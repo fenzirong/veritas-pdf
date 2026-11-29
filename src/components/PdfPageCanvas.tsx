@@ -1,0 +1,950 @@
+/**
+ * PdfPageCanvas — one PDF page with a Zotero-style annotation canvas.
+ *
+ * Layer stack (bottom -> top):
+ *   0  <canvas>              PDF bitmap, HiDPI-backed via `renderPageToCanvas`
+ *   5  paragraph hover ring  visual only, never interactive
+ *   10 annotation fills      highlight / underline / strikethrough (under the text glyphs)
+ *   20 text layer            transparent, selectable glyph boxes produced from
+ *                            `extractPageTextItems` (mouse drag on Windows, long-press on Android)
+ *   30 notes / area boxes / translated-paragraph cards
+ *   40 live drag preview
+ *   50 drawing surface       only mounted while `activeTool` is `area` / `note`
+ *
+ * All geometry that crosses this component boundary is normalized top-left `[0, 1]`
+ * page space, so nothing here depends on the current zoom level.
+ */
+
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type {
+  MouseEvent as ReactMouseEvent,
+  PointerEvent as ReactPointerEvent,
+  ReactElement,
+} from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
+import { Languages, StickyNote } from 'lucide-react';
+
+import { extractPageTextItems, renderPageToCanvas } from '../services/pdfService';
+import type { RawTextItem } from '../services/paragraphExtractor';
+import type {
+  AnnotationColor,
+  ExtractedParagraph,
+  NormalizedRect,
+  ParagraphTranslationResult,
+  PdfAnnotation,
+  TextSelectionInfo,
+  TranslationQAReport,
+} from '../types';
+
+/* -------------------------------------------------------------------------- */
+/* Public contract                                                            */
+/* -------------------------------------------------------------------------- */
+
+export interface PdfPageCanvasProps {
+  pdfDocument: PDFDocumentProxy;
+  pageNumber: number;
+  scale: number;
+  /** Annotations belonging to this page only. */
+  annotations: PdfAnnotation[];
+  /** Reconstructed paragraphs belonging to this page only. */
+  paragraphs: ExtractedParagraph[];
+  /** Paragraph translations keyed by `ExtractedParagraph.id`. */
+  translations: Map<string, ParagraphTranslationResult>;
+  selectedParagraphId: string | null;
+  activeTool: 'select' | 'highlight' | 'underline' | 'area' | 'note';
+  activeColor: AnnotationColor;
+  showInlineOverlay: boolean;
+  onTextSelected: (selection: TextSelectionInfo | null) => void;
+  onCreateAreaAnnotation: (rect: NormalizedRect, type: 'area' | 'note') => void;
+  onSelectAnnotation: (annotation: PdfAnnotation) => void;
+  onSelectParagraph: (paragraph: ExtractedParagraph) => void;
+  onTranslateParagraph: (paragraph: ExtractedParagraph) => void;
+}
+
+/* -------------------------------------------------------------------------- */
+/* Design tokens                                                              */
+/* -------------------------------------------------------------------------- */
+
+interface ColorStyle {
+  /** Highlighter fill, multiplied over the glyphs. */
+  fill: string;
+  /** Solid rule used by `underline` / `strikethrough`. */
+  rule: string;
+  /** Note pin colour. */
+  pin: string;
+  /** Dashed area border. */
+  border: string;
+}
+
+const COLOR_STYLES: Record<AnnotationColor, ColorStyle> = {
+  yellow: {
+    fill: 'bg-amber-300/60',
+    rule: 'bg-amber-500',
+    pin: 'bg-amber-400 text-amber-950',
+    border: 'border-amber-500/80',
+  },
+  green: {
+    fill: 'bg-emerald-300/60',
+    rule: 'bg-emerald-500',
+    pin: 'bg-emerald-400 text-emerald-950',
+    border: 'border-emerald-500/80',
+  },
+  blue: {
+    fill: 'bg-sky-300/60',
+    rule: 'bg-sky-500',
+    pin: 'bg-sky-400 text-sky-950',
+    border: 'border-sky-500/80',
+  },
+  pink: {
+    fill: 'bg-pink-300/60',
+    rule: 'bg-pink-500',
+    pin: 'bg-pink-400 text-pink-950',
+    border: 'border-pink-500/80',
+  },
+  purple: {
+    fill: 'bg-violet-300/60',
+    rule: 'bg-violet-500',
+    pin: 'bg-violet-400 text-violet-950',
+    border: 'border-violet-500/80',
+  },
+};
+
+const PIN_SIZE = 0.024;
+const MIN_DRAG_SIZE = 0.005;
+const CONTEXT_RADIUS = 180;
+
+/* -------------------------------------------------------------------------- */
+/* Geometry helpers (pure)                                                    */
+/* -------------------------------------------------------------------------- */
+
+function clamp(value: number, min: number, max: number): number {
+  return value < min ? min : value > max ? max : value;
+}
+
+function clamp01(value: number): number {
+  return clamp(value, 0, 1);
+}
+
+function normalizeRect(points: {
+  startX: number;
+  startY: number;
+  endX: number;
+  endY: number;
+}): NormalizedRect {
+  const x = clamp01(Math.min(points.startX, points.endX));
+  const y = clamp01(Math.min(points.startY, points.endY));
+  const right = clamp01(Math.max(points.startX, points.endX));
+  const bottom = clamp01(Math.max(points.startY, points.endY));
+  return { x, y, width: Math.max(0, right - x), height: Math.max(0, bottom - y) };
+}
+
+function percentRect(rect: NormalizedRect): {
+  left: string;
+  top: string;
+  width: string;
+  height: string;
+} {
+  return {
+    left: `${rect.x * 100}%`,
+    top: `${rect.y * 100}%`,
+    width: `${Math.max(rect.width, 0) * 100}%`,
+    height: `${Math.max(rect.height, 0) * 100}%`,
+  };
+}
+
+function containsPoint(rect: NormalizedRect, x: number, y: number, padding = 0): boolean {
+  return (
+    x >= rect.x - padding &&
+    x <= rect.x + rect.width + padding &&
+    y >= rect.y - padding &&
+    y <= rect.y + rect.height + padding
+  );
+}
+
+function overlapArea(a: NormalizedRect, b: NormalizedRect): number {
+  const left = Math.max(a.x, b.x);
+  const top = Math.max(a.y, b.y);
+  const right = Math.min(a.x + a.width, b.x + b.width);
+  const bottom = Math.min(a.y + a.height, b.y + b.height);
+  if (right <= left || bottom <= top) return 0;
+  return (right - left) * (bottom - top);
+}
+
+function findParagraphAtPoint(
+  paragraphs: readonly ExtractedParagraph[],
+  x: number,
+  y: number,
+): ExtractedParagraph | null {
+  for (const paragraph of paragraphs) {
+    if (containsPoint(paragraph.bbox, x, y, 0.006)) return paragraph;
+  }
+  return null;
+}
+
+function findParagraphByOverlap(
+  paragraphs: readonly ExtractedParagraph[],
+  rects: readonly NormalizedRect[],
+): ExtractedParagraph | null {
+  let best: ExtractedParagraph | null = null;
+  let bestScore = 0;
+  for (const paragraph of paragraphs) {
+    let score = 0;
+    for (const rect of rects) score += overlapArea(paragraph.bbox, rect);
+    if (score > bestScore) {
+      bestScore = score;
+      best = paragraph;
+    }
+  }
+  return best;
+}
+
+/** Sentence-ish window around the selection, used when no paragraph bbox matches. */
+function buildContextWindow(pageText: string, selectedText: string): string {
+  if (!pageText) return selectedText;
+  const needle = selectedText.slice(0, 64);
+  const index = needle ? pageText.indexOf(needle) : -1;
+  if (index < 0) return pageText.slice(0, CONTEXT_RADIUS * 2).trim();
+  const start = Math.max(0, index - CONTEXT_RADIUS);
+  const end = Math.min(pageText.length, index + selectedText.length + CONTEXT_RADIUS);
+  return pageText.slice(start, end).trim();
+}
+
+function qaBadgeClasses(qa: TranslationQAReport): string {
+  return qa.passed
+    ? 'bg-emerald-500/15 text-emerald-700 ring-emerald-500/30 dark:text-emerald-300'
+    : 'bg-rose-500/15 text-rose-700 ring-rose-500/30 dark:text-rose-300';
+}
+
+/* -------------------------------------------------------------------------- */
+/* Component                                                                  */
+/* -------------------------------------------------------------------------- */
+
+export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
+  const {
+    pdfDocument,
+    pageNumber,
+    scale,
+    annotations,
+    paragraphs,
+    translations,
+    selectedParagraphId,
+    activeTool,
+    activeColor,
+    showInlineOverlay,
+    onTextSelected,
+    onCreateAreaAnnotation,
+    onSelectAnnotation,
+    onSelectParagraph,
+    onTranslateParagraph,
+  } = props;
+
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const textLayerRef = useRef<HTMLDivElement | null>(null);
+  const drawLayerRef = useRef<HTMLDivElement | null>(null);
+
+  const renderTokenRef = useRef(0);
+  const hoverFrameRef = useRef(0);
+  const hasActiveSelectionRef = useRef(false);
+  const dragRef = useRef<{ pointerId: number; startX: number; startY: number } | null>(null);
+
+  const [pageSize, setPageSize] = useState<{ width: number; height: number } | null>(null);
+  const [textItems, setTextItems] = useState<RawTextItem[]>([]);
+  const [textLayerError, setTextLayerError] = useState<string | null>(null);
+  const [renderError, setRenderError] = useState<string | null>(null);
+  const [hoveredParagraphId, setHoveredParagraphId] = useState<string | null>(null);
+  const [draftRect, setDraftRect] = useState<NormalizedRect | null>(null);
+
+  const isDrawTool = activeTool === 'area' || activeTool === 'note';
+  const isTextTool =
+    activeTool === 'select' || activeTool === 'highlight' || activeTool === 'underline';
+
+  /* ------------------------------ page bitmap ----------------------------- */
+
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+
+    const token = renderTokenRef.current + 1;
+    renderTokenRef.current = token;
+
+    let disposed = false;
+    let cancelRender: (() => void) | null = null;
+
+    setRenderError(null);
+
+    void (async () => {
+      try {
+        const page = await pdfDocument.getPage(pageNumber);
+        // Render off-screen first: PDF.js refuses two concurrent renders on one canvas,
+        // and a stale scale change must never interleave with the live one.
+        const staging = document.createElement('canvas');
+        const result = await renderPageToCanvas(page, staging, scale);
+        cancelRender = result.cancel;
+
+        if (disposed || token !== renderTokenRef.current) {
+          cancelRender();
+          return;
+        }
+
+        const context = canvas.getContext('2d');
+        if (!context) throw new Error('无法获取 canvas 2D 上下文，页面渲染中止。');
+
+        canvas.width = staging.width;
+        canvas.height = staging.height;
+        canvas.style.width =
+          staging.style.width || `${Math.floor(result.viewport.width)}px`;
+        canvas.style.height =
+          staging.style.height || `${Math.floor(result.viewport.height)}px`;
+        context.clearRect(0, 0, canvas.width, canvas.height);
+        context.drawImage(staging, 0, 0);
+
+        setPageSize({
+          width: Math.floor(result.viewport.width),
+          height: Math.floor(result.viewport.height),
+        });
+      } catch (error) {
+        if (disposed || token !== renderTokenRef.current) return;
+        setRenderError(error instanceof Error ? error.message : '页面渲染失败。');
+      }
+    })();
+
+    return () => {
+      disposed = true;
+      // Cancels an in-flight PDF.js render task; a settled task is a no-op by contract.
+      if (cancelRender) cancelRender();
+    };
+  }, [pdfDocument, pageNumber, scale]);
+
+  /* ------------------------------ text layer ------------------------------ */
+
+  useEffect(() => {
+    let disposed = false;
+    setTextItems([]);
+    setTextLayerError(null);
+
+    void (async () => {
+      try {
+        const page = await pdfDocument.getPage(pageNumber);
+        const items = await extractPageTextItems(page);
+        if (!disposed) setTextItems(items);
+      } catch (error) {
+        if (disposed) return;
+        setTextItems([]);
+        setTextLayerError(error instanceof Error ? error.message : '文本层提取失败。');
+      }
+    })();
+
+    return () => {
+      disposed = true;
+    };
+  }, [pdfDocument, pageNumber]);
+
+  /** Reconstructed reading-order page text, used for selection context fallbacks. */
+  const pageText = useMemo(() => {
+    let buffer = '';
+    for (const item of textItems) {
+      buffer += item.str;
+      if (item.hasEOL) buffer += ' ';
+    }
+    return buffer.replace(/\s+/g, ' ').trim();
+  }, [textItems]);
+
+  /* ------------------------------- selection ------------------------------ */
+
+  const reportSelection = useCallback(
+    (next: TextSelectionInfo | null) => {
+      if (next) {
+        hasActiveSelectionRef.current = true;
+      } else {
+        if (!hasActiveSelectionRef.current) return;
+        hasActiveSelectionRef.current = false;
+      }
+      onTextSelected(next);
+    },
+    [onTextSelected],
+  );
+
+  const readSelection = useCallback(() => {
+    const layer = textLayerRef.current;
+    if (!layer) return;
+
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) {
+      reportSelection(null);
+      return;
+    }
+
+    const range = selection.getRangeAt(0);
+    if (!layer.contains(range.commonAncestorContainer)) {
+      reportSelection(null);
+      return;
+    }
+
+    const plainText = selection.toString().replace(/\s+/g, ' ').trim();
+    if (!plainText) {
+      reportSelection(null);
+      return;
+    }
+
+    const layerBounds = layer.getBoundingClientRect();
+    if (layerBounds.width <= 0 || layerBounds.height <= 0) return;
+
+    const clientRects = Array.from(range.getClientRects());
+    const rects: NormalizedRect[] = [];
+    const seen = new Set<string>();
+
+    for (const clientRect of clientRects) {
+      const width = clientRect.width / layerBounds.width;
+      const height = clientRect.height / layerBounds.height;
+      if (width <= 0 || height <= 0.0008) continue;
+
+      const rect: NormalizedRect = {
+        x: clamp01((clientRect.left - layerBounds.left) / layerBounds.width),
+        y: clamp01((clientRect.top - layerBounds.top) / layerBounds.height),
+        width: Math.min(width, 1),
+        height: Math.min(height, 1),
+      };
+      if (rect.x + rect.width > 1) rect.width = Math.max(0, 1 - rect.x);
+      if (rect.y + rect.height > 1) rect.height = Math.max(0, 1 - rect.y);
+
+      const key = `${rect.x.toFixed(4)}:${rect.y.toFixed(4)}:${rect.width.toFixed(4)}:${rect.height.toFixed(4)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rects.push(rect);
+    }
+
+    if (rects.length === 0) {
+      reportSelection(null);
+      return;
+    }
+
+    const anchorRect = clientRects[0];
+    const anchorX = anchorRect
+      ? anchorRect.left + anchorRect.width / 2
+      : layerBounds.left + layerBounds.width / 2;
+    const anchorY = anchorRect ? anchorRect.top : layerBounds.top;
+
+    const hitParagraph =
+      findParagraphByOverlap(paragraphs, rects) ??
+      findParagraphAtPoint(
+        paragraphs,
+        (anchorX - layerBounds.left) / layerBounds.width,
+        (anchorY - layerBounds.top) / layerBounds.height,
+      );
+
+    const contextText = hitParagraph
+      ? hitParagraph.text.replace(/\s+/g, ' ').trim()
+      : buildContextWindow(pageText, plainText);
+
+    reportSelection({
+      text: plainText,
+      pageNumber,
+      rects,
+      contextText,
+      anchorX,
+      anchorY,
+    });
+  }, [pageNumber, paragraphs, pageText, reportSelection]);
+
+  useEffect(() => {
+    let frame = 0;
+    const handler = () => {
+      if (frame) cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        readSelection();
+      });
+    };
+
+    document.addEventListener('selectionchange', handler);
+    return () => {
+      document.removeEventListener('selectionchange', handler);
+      if (frame) cancelAnimationFrame(frame);
+    };
+  }, [readSelection]);
+
+  /* --------------------------- click / hover hits -------------------------- */
+
+  const pointFromEvent = useCallback(
+    (clientX: number, clientY: number): { x: number; y: number; bounds: DOMRect } | null => {
+      const layer = textLayerRef.current ?? drawLayerRef.current;
+      if (!layer) return null;
+      const bounds = layer.getBoundingClientRect();
+      if (bounds.width <= 0 || bounds.height <= 0) return null;
+      return {
+        x: clamp01((clientX - bounds.left) / bounds.width),
+        y: clamp01((clientY - bounds.top) / bounds.height),
+        bounds,
+      };
+    },
+    [],
+  );
+
+  const handleClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed && selection.rangeCount > 0) {
+        // A drag-select just finished: the selection owns this gesture.
+        return;
+      }
+
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point) return;
+
+      const reversed = [...annotations].reverse();
+      const noteHit = reversed.find(
+        (annotation) =>
+          annotation.type === 'note' &&
+          annotation.rects.some((rect) => containsPoint(rect, point.x, point.y, PIN_SIZE)),
+      );
+      if (noteHit) {
+        onSelectAnnotation(noteHit);
+        return;
+      }
+
+      const areaHit = reversed.find(
+        (annotation) =>
+          annotation.type === 'area' &&
+          annotation.rects.some((rect) => containsPoint(rect, point.x, point.y)),
+      );
+      if (areaHit) {
+        onSelectAnnotation(areaHit);
+        return;
+      }
+
+      const paragraph = findParagraphAtPoint(paragraphs, point.x, point.y);
+      if (paragraph) onSelectParagraph(paragraph);
+    },
+    [annotations, onSelectAnnotation, onSelectParagraph, paragraphs, pointFromEvent],
+  );
+
+  const handleDoubleClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point) return;
+      const paragraph = findParagraphAtPoint(paragraphs, point.x, point.y);
+      if (paragraph) onTranslateParagraph(paragraph);
+    },
+    [onTranslateParagraph, paragraphs, pointFromEvent],
+  );
+
+  useEffect(() => {
+    return () => {
+      if (hoverFrameRef.current) cancelAnimationFrame(hoverFrameRef.current);
+    };
+  }, []);
+
+  const handlePointerMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (isDrawTool || dragRef.current) return;
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point || hoverFrameRef.current) return;
+
+      const { x, y } = point;
+      hoverFrameRef.current = requestAnimationFrame(() => {
+        hoverFrameRef.current = 0;
+        const hit = findParagraphAtPoint(paragraphs, x, y);
+        setHoveredParagraphId(hit ? hit.id : null);
+      });
+    },
+    [isDrawTool, paragraphs, pointFromEvent],
+  );
+
+  const handlePointerLeave = useCallback(() => {
+    setHoveredParagraphId(null);
+  }, []);
+
+  /* ------------------------------ area / note ----------------------------- */
+
+  const handleDrawStart = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isDrawTool) return;
+
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point) return;
+
+      if (activeTool === 'note') {
+        const half = PIN_SIZE / 2;
+        onCreateAreaAnnotation(
+          {
+            x: clamp(point.x - half, 0, 1 - PIN_SIZE),
+            y: clamp(point.y - half, 0, 1 - PIN_SIZE),
+            width: PIN_SIZE,
+            height: PIN_SIZE,
+          },
+          'note',
+        );
+        return;
+      }
+
+      event.currentTarget.setPointerCapture(event.pointerId);
+      dragRef.current = { pointerId: event.pointerId, startX: point.x, startY: point.y };
+      setDraftRect({ x: point.x, y: point.y, width: 0, height: 0 });
+    },
+    [activeTool, isDrawTool, onCreateAreaAnnotation, pointFromEvent],
+  );
+
+  const handleDrawMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point) return;
+      setDraftRect(
+        normalizeRect({
+          startX: drag.startX,
+          startY: drag.startY,
+          endX: point.x,
+          endY: point.y,
+        }),
+      );
+    },
+    [pointFromEvent],
+  );
+
+  const finishDrag = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+
+      if (event.currentTarget.hasPointerCapture(drag.pointerId)) {
+        event.currentTarget.releasePointerCapture(drag.pointerId);
+      }
+
+      const point = pointFromEvent(event.clientX, event.clientY);
+      dragRef.current = null;
+      setDraftRect(null);
+      if (!point) return;
+
+      const rect = normalizeRect({
+        startX: drag.startX,
+        startY: drag.startY,
+        endX: point.x,
+        endY: point.y,
+      });
+      if (rect.width < MIN_DRAG_SIZE || rect.height < MIN_DRAG_SIZE) return;
+      onCreateAreaAnnotation(rect, 'area');
+    },
+    [onCreateAreaAnnotation, pointFromEvent],
+  );
+
+  useEffect(() => {
+    if (!isDrawTool) {
+      dragRef.current = null;
+      setDraftRect(null);
+    }
+  }, [isDrawTool]);
+
+  /* ------------------------------- rendering ------------------------------ */
+
+  const visibleTranslations = useMemo(() => {
+    const entries: Array<{ paragraph: ExtractedParagraph; result: ParagraphTranslationResult }> = [];
+    if (!showInlineOverlay) return entries;
+    for (const paragraph of paragraphs) {
+      const result = translations.get(paragraph.id);
+      if (result) entries.push({ paragraph, result });
+    }
+    return entries;
+  }, [paragraphs, showInlineOverlay, translations]);
+
+  const canvasWidth = pageSize ? pageSize.width : 0;
+  const canvasHeight = pageSize ? pageSize.height : 0;
+
+  return (
+    <div className="flex w-full justify-center">
+      <div className="relative">
+        <div
+          className="relative overflow-hidden rounded-md bg-white shadow-[0_1px_2px_rgba(15,23,42,0.10),0_12px_28px_-12px_rgba(15,23,42,0.35)] ring-1 ring-slate-900/10 dark:ring-slate-100/10"
+          style={pageSize ? { width: canvasWidth, height: canvasHeight } : undefined}
+          onPointerMove={handlePointerMove}
+          onPointerLeave={handlePointerLeave}
+        >
+          <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />
+
+          {!pageSize && !renderError ? (
+            <div className="absolute inset-0 flex min-h-[320px] min-w-[240px] animate-pulse items-center justify-center bg-slate-100 dark:bg-slate-800">
+              <span className="text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
+                渲染第 {pageNumber} 页…
+              </span>
+            </div>
+          ) : null}
+
+          {/* 5 — paragraph hover / selection ring (visual only) */}
+          <div className="pointer-events-none absolute inset-0 z-[5]">
+            {paragraphs.map((paragraph) => {
+              const isHovered = paragraph.id === hoveredParagraphId;
+              const isSelected = paragraph.id === selectedParagraphId;
+              if (!isHovered && !isSelected) return null;
+              return (
+                <div
+                  key={`para-ring-${paragraph.id}`}
+                  className={[
+                    'absolute rounded-[3px] transition-colors duration-150',
+                    isSelected
+                      ? 'bg-sky-400/10 ring-1 ring-sky-500/60'
+                      : 'bg-sky-400/[0.06] ring-1 ring-sky-400/30',
+                  ].join(' ')}
+                  style={percentRect(paragraph.bbox)}
+                />
+              );
+            })}
+          </div>
+
+          {/* 10 — annotation fills, kept under the glyphs */}
+          <div className="pointer-events-none absolute inset-0 z-10">
+            {annotations.map((annotation) => {
+              const style = COLOR_STYLES[annotation.color];
+              return annotation.rects.map((rect, index) => {
+                if (annotation.type === 'highlight') {
+                  return (
+                    <div
+                      key={`${annotation.id}-hl-${index}`}
+                      className={`absolute rounded-[2px] mix-blend-multiply ${style.fill}`}
+                      style={percentRect(rect)}
+                    />
+                  );
+                }
+                if (annotation.type === 'underline') {
+                  return (
+                    <div
+                      key={`${annotation.id}-ul-${index}`}
+                      className={`absolute ${style.rule}`}
+                      style={{
+                        left: `${rect.x * 100}%`,
+                        width: `${rect.width * 100}%`,
+                        top: `${(rect.y + rect.height) * 100}%`,
+                        height: '2px',
+                        transform: 'translateY(-1px)',
+                      }}
+                    />
+                  );
+                }
+                if (annotation.type === 'strikethrough') {
+                  return (
+                    <div
+                      key={`${annotation.id}-st-${index}`}
+                      className={`absolute ${style.rule}`}
+                      style={{
+                        left: `${rect.x * 100}%`,
+                        width: `${rect.width * 100}%`,
+                        top: `${(rect.y + rect.height / 2) * 100}%`,
+                        height: '1.5px',
+                        transform: 'translateY(-50%)',
+                      }}
+                    />
+                  );
+                }
+                return null;
+              });
+            })}
+          </div>
+
+          {/* 20 — transparent selectable text layer */}
+          <div
+            ref={textLayerRef}
+            className={[
+              'absolute inset-0 z-20 select-text',
+              isTextTool ? 'pointer-events-auto cursor-text' : 'pointer-events-none',
+            ].join(' ')}
+            style={{ touchAction: isDrawTool ? 'none' : 'auto' }}
+            onClick={handleClick}
+            onDoubleClick={handleDoubleClick}
+          >
+            {textItems.map((item, index) => (
+              <span
+                key={`txt-${index}-${item.x.toFixed(4)}-${item.y.toFixed(4)}`}
+                className="absolute overflow-hidden whitespace-pre text-transparent selection:bg-sky-400/50"
+                style={{
+                  left: `${item.x * 100}%`,
+                  top: `${item.y * 100}%`,
+                  width: `${Math.max(item.width, 0.004) * 100}%`,
+                  height: `${Math.max(item.height, 0.004) * 100}%`,
+                  fontSize: `${Math.max(4, item.fontSize * (canvasHeight || 1))}px`,
+                  lineHeight: 1,
+                }}
+              >
+                {item.str}
+              </span>
+            ))}
+          </div>
+
+          {/* 30 — area boxes, note pins, translated paragraph cards */}
+          <div className="pointer-events-none absolute inset-0 z-30">
+            {annotations.map((annotation) => {
+              const style = COLOR_STYLES[annotation.color];
+              return annotation.rects.map((rect, index) => {
+                if (annotation.type === 'area') {
+                  return (
+                    <div
+                      key={`${annotation.id}-area-${index}`}
+                      className={`absolute rounded-[3px] border-2 border-dashed ${style.border}`}
+                      style={percentRect(rect)}
+                    />
+                  );
+                }
+                if (annotation.type === 'note') {
+                  return (
+                    <button
+                      key={`${annotation.id}-note-${index}`}
+                      type="button"
+                      title={annotation.comment || '便签'}
+                      aria-label={annotation.comment || '便签'}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        onSelectAnnotation(annotation);
+                      }}
+                      className={`pointer-events-auto absolute flex items-center justify-center rounded-full shadow-md ring-1 ring-black/10 transition-transform hover:scale-110 ${style.pin}`}
+                      style={{
+                        left: `${rect.x * 100}%`,
+                        top: `${rect.y * 100}%`,
+                        width: 22,
+                        height: 22,
+                        transform: 'translate(-4px, -4px)',
+                      }}
+                    >
+                      <StickyNote className="h-3 w-3" aria-hidden="true" />
+                    </button>
+                  );
+                }
+                return null;
+              });
+            })}
+
+            {visibleTranslations.map(({ paragraph, result }) => {
+              const width = Math.min(Math.max(paragraph.bbox.width, 0.34), 0.98);
+              const left = clamp(paragraph.bbox.x, 0, 0.98 - width);
+              const below = paragraph.bbox.y + paragraph.bbox.height;
+              // 页面下方留给卡片的空间不够时，改为覆盖在段落上，避免被裁切。
+              const placeBelow = below <= 0.62;
+              const top = placeBelow
+                ? clamp(below, 0, 0.98)
+                : clamp(paragraph.bbox.y, 0, 0.98);
+              return (
+                <div
+                  key={`tr-${paragraph.id}`}
+                  className="pointer-events-auto absolute max-h-[45%] overflow-auto rounded-md border border-sky-300/60 bg-white/95 p-2 text-[11px] leading-snug text-slate-700 shadow-lg ring-1 ring-sky-500/10 backdrop-blur-sm dark:border-sky-700/60 dark:bg-slate-900/95 dark:text-slate-200"
+                  style={{
+                    left: `${left * 100}%`,
+                    top: `${top * 100}%`,
+                    width: `${width * 100}%`,
+                    transform: placeBelow ? 'translateY(3px)' : 'none',
+                  }}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    onSelectParagraph(paragraph);
+                  }}
+                >
+                  <div className="mb-1 flex items-center justify-between gap-2">
+                    <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">
+                      {paragraph.kind} · 译
+                    </span>
+                    <span
+                      className={`shrink-0 rounded-full px-1.5 py-px text-[9px] font-semibold ring-1 ${qaBadgeClasses(result.qa)}`}
+                    >
+                      QA {result.qa.score}
+                    </span>
+                  </div>
+                  <p className="whitespace-pre-wrap">{result.translatedText}</p>
+                  {result.notes ? (
+                    <p className="mt-1 text-[10px] italic text-slate-500 dark:text-slate-400">
+                      {result.notes}
+                    </p>
+                  ) : null}
+                </div>
+              );
+            })}
+          </div>
+
+          {/* 30 — translate affordance on the hovered paragraph */}
+          {hoveredParagraphId ? (
+            <HoverTranslateButton
+              paragraph={paragraphs.find((item) => item.id === hoveredParagraphId) ?? null}
+              onTranslate={onTranslateParagraph}
+            />
+          ) : null}
+
+          {/* 40 — live drag preview */}
+          {draftRect ? (
+            <div
+              className="pointer-events-none absolute z-40 rounded-[3px] border-2 border-dashed border-indigo-500 bg-indigo-400/15"
+              style={percentRect(draftRect)}
+            />
+          ) : null}
+
+          {/* 50 — drawing surface */}
+          {isDrawTool ? (
+            <div
+              ref={drawLayerRef}
+              className={[
+                'absolute inset-0 z-50',
+                activeTool === 'area' ? 'cursor-crosshair' : 'cursor-copy',
+              ].join(' ')}
+              style={{ touchAction: 'none' }}
+              onPointerDown={handleDrawStart}
+              onPointerMove={handleDrawMove}
+              onPointerUp={finishDrag}
+              onPointerCancel={finishDrag}
+            />
+          ) : null}
+
+          {renderError ? (
+            <div className="absolute inset-0 z-[60] flex items-center justify-center bg-rose-50/90 p-4 text-center dark:bg-rose-950/80">
+              <p className="text-xs font-medium text-rose-700 dark:text-rose-300">{renderError}</p>
+            </div>
+          ) : null}
+        </div>
+
+        <div className="mt-1 flex items-center justify-between px-0.5 text-[10px] text-slate-400 dark:text-slate-500">
+          <span>第 {pageNumber} 页</span>
+          <span className="flex items-center gap-2">
+            {textLayerError ? (
+              <span className="text-amber-600 dark:text-amber-400">文本层不可选</span>
+            ) : null}
+            <span>
+              {Math.round(scale * 100)}% · {activeColor}
+            </span>
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* Sub-components                                                             */
+/* -------------------------------------------------------------------------- */
+
+interface HoverTranslateButtonProps {
+  paragraph: ExtractedParagraph | null;
+  onTranslate: (paragraph: ExtractedParagraph) => void;
+}
+
+function HoverTranslateButton({
+  paragraph,
+  onTranslate,
+}: HoverTranslateButtonProps): ReactElement | null {
+  if (!paragraph) return null;
+  return (
+    <button
+      type="button"
+      title="翻译该段落"
+      aria-label="翻译该段落"
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation();
+        onTranslate(paragraph);
+      }}
+      className="absolute z-30 flex items-center gap-1 rounded-full bg-slate-900/90 px-2 py-1 text-[10px] font-medium text-white shadow-md transition hover:bg-slate-900 dark:bg-slate-100/90 dark:text-slate-900 dark:hover:bg-white"
+      style={{
+        left: `calc(${clamp01(paragraph.bbox.x + paragraph.bbox.width) * 100}% - 3.25rem)`,
+        top: `${clamp01(paragraph.bbox.y) * 100}%`,
+        transform: 'translateY(-100%)',
+      }}
+    >
+      <Languages className="h-3 w-3" aria-hidden="true" />
+      译
+    </button>
+  );
+}
+
+export default PdfPageCanvas;
