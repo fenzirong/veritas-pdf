@@ -1,0 +1,193 @@
+/**
+ * VeritasPDF Shared Domain Contracts
+ * Referenced architectures:
+ * - Zotero PDF Reader: normalized [0..1] page-space annotations
+ * - PDFMathTranslate (pdf2zh): formula/citation placeholder protection & glossary-locked translation
+ * - Readest: Tauri v2 cross-platform Windows + Android responsive reader
+ */
+
+export interface NormalizedRect {
+  /** All coordinates normalized in [0, 1] relative to page width & height */
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
+export type AnnotationType = 'highlight' | 'underline' | 'strikethrough' | 'area' | 'note';
+
+export type AnnotationColor = 'yellow' | 'green' | 'blue' | 'pink' | 'purple';
+
+export interface PdfAnnotation {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  type: AnnotationType;
+  color: AnnotationColor;
+  rects: NormalizedRect[];
+  selectedText: string;
+  comment: string;
+  tags: string[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface PdfDocumentMeta {
+  id: string;
+  title: string;
+  fileName: string;
+  fileSize: number;
+  pageCount: number;
+  lastPage: number;
+  addedAt: number;
+  lastOpenedAt: number;
+}
+
+export interface OutlineItem {
+  title: string;
+  pageNumber: number | null;
+  children: OutlineItem[];
+}
+
+export type ParagraphKind = 'heading' | 'body' | 'caption' | 'footnote' | 'formula' | 'list';
+
+export interface ExtractedParagraph {
+  id: string;
+  pageNumber: number;
+  indexOnPage: number;
+  column: number;
+  kind: ParagraphKind;
+  text: string;
+  /** Bounding box normalized [0, 1] */
+  bbox: NormalizedRect;
+}
+
+export interface ProtectedToken {
+  placeholder: string; // e.g. "{v0}"
+  original: string;
+  kind: 'formula' | 'code' | 'citation' | 'url' | 'doi';
+}
+
+export interface MaskedTextResult {
+  maskedText: string;
+  tokens: ProtectedToken[];
+}
+
+export interface GlossaryEntry {
+  id: string;
+  /** Optional document scope; null means global glossary */
+  docId: string | null;
+  sourceTerm: string;
+  targetTerm: string;
+  domain?: string;
+  notes?: string;
+  caseSensitive?: boolean;
+  createdAt: number;
+}
+
+export type TranslationProviderKind = 'openai-compatible' | 'deepl' | 'ollama' | 'demo-rigorous';
+
+export type TranslationDomain = 'academic' | 'computer-science' | 'medicine' | 'law' | 'finance' | 'general';
+
+export interface TranslationConfig {
+  provider: TranslationProviderKind;
+  apiBaseUrl: string;
+  apiKey: string;
+  model: string;
+  sourceLang: string; // 'auto' | 'en' | 'zh' | 'ja' | 'de' | 'fr'
+  targetLang: string; // 'zh-CN' | 'en' | 'ja' | ...
+  domain: TranslationDomain;
+  temperature: number;
+  strictMode: boolean;
+  /** Concurrency for full-document translation */
+  maxConcurrency: number;
+  /** Include neighboring paragraph context for rigor */
+  includeContext: boolean;
+  /** Use Tauri native HTTP proxy when running inside Tauri (Windows/Android) */
+  useNativeProxy: boolean;
+}
+
+export type QASeverity = 'error' | 'warning';
+
+export interface QAIssue {
+  code:
+    | 'MISSING_PLACEHOLDER'
+    | 'EXTRA_PLACEHOLDER'
+    | 'NUMBER_MISMATCH'
+    | 'GLOSSARY_VIOLATION'
+    | 'LENGTH_ANOMALY'
+    | 'UNTRANSLATED_OUTPUT';
+  severity: QASeverity;
+  message: string;
+  detail?: string;
+}
+
+export interface TranslationQAReport {
+  passed: boolean;
+  score: number; // 0..100
+  issues: QAIssue[];
+}
+
+export interface WordTranslationResult {
+  word: string;
+  contextSentence: string;
+  phonetic?: string;
+  partOfSpeech?: string;
+  contextualMeaning: string;
+  literalMeaning?: string;
+  domainNotes?: string;
+  alternatives: string[];
+  qa: TranslationQAReport;
+  provider: TranslationProviderKind;
+  cached: boolean;
+}
+
+export interface ParagraphTranslationResult {
+  paragraphId: string;
+  pageNumber: number;
+  sourceText: string;
+  translatedText: string;
+  notes?: string;
+  qa: TranslationQAReport;
+  provider: TranslationProviderKind;
+  model: string;
+  cached: boolean;
+  translatedAt: number;
+}
+
+export type FullDocJobStatus = 'idle' | 'running' | 'paused' | 'completed' | 'cancelled' | 'error';
+
+export interface FullDocTranslationProgress {
+  status: FullDocJobStatus;
+  totalParagraphs: number;
+  completedParagraphs: number;
+  cachedHits: number;
+  failedParagraphs: number;
+  qaWarnings: number;
+  currentPage: number;
+  startedAt: number | null;
+  errorMessage?: string;
+}
+
+export interface TextSelectionInfo {
+  text: string;
+  pageNumber: number;
+  rects: NormalizedRect[];
+  /** Surrounding sentence or paragraph for rigorous contextual translation */
+  contextText: string;
+  /** Viewport anchor for popover positioning */
+  anchorX: number;
+  anchorY: number;
+}
+
+export type SidebarTab = 'library' | 'outline' | 'annotations' | 'glossary';
+export type RightPanelTab = 'paragraph' | 'fulldoc' | 'qa';
+export type ReaderViewMode = 'single' | 'bilingual-side' | 'bilingual-overlay';
+
+export interface AppSettings {
+  theme: 'dark' | 'light' | 'sepia';
+  defaultScale: number;
+  defaultAnnotationColor: AnnotationColor;
+  showInlineTranslationOverlay: boolean;
+  translation: TranslationConfig;
+}
