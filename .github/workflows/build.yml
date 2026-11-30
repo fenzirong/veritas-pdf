@@ -13,6 +13,13 @@ concurrency:
   group: build-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  # Tauri CLI 2.12.x generates an Android project targeting compileSdk/targetSdk
+  # 37 on an AGP 9 / Gradle 9 toolchain. Both need a JDK >= 17; 21 is the
+  # version validated here (the runner image default is 25, which AGP 9 does
+  # not officially support, so it is pinned explicitly).
+  JAVA_VERSION: '21'
+
 jobs:
   # ---------------------------------------------------------------------------
   # 1. Lint / typecheck / unit tests / frontend bundle
@@ -96,6 +103,15 @@ jobs:
     name: Build Android (arm64 APK)
     needs: test
     runs-on: ubuntu-latest
+    env:
+      # The ubuntu runner image already ships a complete Android SDK
+      # (cmdline-tools, platforms 34-37, build-tools 34-37, NDK 27.3/29/30).
+      # android-actions/setup-android is deliberately NOT used: it installs the
+      # retired legacy "tools" package by default, so it aborts with
+      # "Warning: Failed to find package 'tools'" + "sdkmanager failed with
+      # exit code 1" on current images.
+      ANDROID_HOME: /usr/local/lib/android/sdk
+      ANDROID_SDK_ROOT: /usr/local/lib/android/sdk
     steps:
       - uses: actions/checkout@v4
 
@@ -115,7 +131,7 @@ jobs:
         uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '17'
+          java-version: ${{ env.JAVA_VERSION }}
 
       - name: Setup Rust (with Android target)
         uses: dtolnay/rust-toolchain@stable
@@ -127,27 +143,87 @@ jobs:
         with:
           workspaces: src-tauri -> target
 
-      - name: Setup Android SDK
-        uses: android-actions/setup-android@v3
-
-      - name: Install Android platform, build-tools and NDK
+      - name: Detect Android SDK tooling
+        shell: bash
         run: |
-          sdkmanager --install "platforms;android-34" "build-tools;34.0.0" "ndk;26.1.10909125"
-
-      - name: Export Android environment
-        run: |
+          set -euo pipefail
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
-          echo "ANDROID_HOME=${SDK}" >> "$GITHUB_ENV"
-          echo "ANDROID_SDK_ROOT=${SDK}" >> "$GITHUB_ENV"
-          echo "NDK_HOME=${SDK}/ndk/26.1.10909125" >> "$GITHUB_ENV"
-          echo "ANDROID_NDK_HOME=${SDK}/ndk/26.1.10909125" >> "$GITHUB_ENV"
-          echo "NDK_PATH=${SDK}/ndk/26.1.10909125" >> "$GITHUB_ENV"
+          if [ ! -d "$SDK" ]; then
+            echo "::error::Android SDK not found at '$SDK'"
+            exit 1
+          fi
+
+          SDKMGR="$(find "$SDK/cmdline-tools" -maxdepth 3 -type f -name sdkmanager 2>/dev/null | sort -V | tail -n1 || true)"
+          if [ -z "$SDKMGR" ]; then
+            echo "::error::sdkmanager not found under $SDK/cmdline-tools"
+            exit 1
+          fi
+          chmod +x "$SDKMGR" || true
+          echo "sdkmanager: $SDKMGR"
+          echo "SDKMANAGER=$SDKMGR" >> "$GITHUB_ENV"
+          echo "$(dirname "$SDKMGR")" >> "$GITHUB_PATH"
+
+          # Accept all licences so AGP may auto-install anything still missing.
+          yes 2>/dev/null | "$SDKMGR" --licenses > /dev/null 2>&1 || true
+
+          echo "== installed platforms =="
+          ls -1 "$SDK/platforms" 2>/dev/null | sort -V | tail -n 6 || true
+          echo "== installed build-tools =="
+          ls -1 "$SDK/build-tools" 2>/dev/null | sort -V | tail -n 6 || true
+          echo "== installed NDKs =="
+          ls -1 "$SDK/ndk" 2>/dev/null | sort -V || true
+
+      - name: Export Android NDK environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+
+          # Prefer the NDK the image already advertises (27.3.13750724 on
+          # ubuntu-26.04); otherwise fall back to the newest installed one.
+          NDK="${ANDROID_NDK_HOME:-${ANDROID_NDK:-}}"
+          if [ -z "${NDK:-}" ] || [ ! -d "$NDK" ]; then
+            NDK="$(ls -d "$SDK"/ndk/*/ 2>/dev/null | sort -V | tail -n1 || true)"
+            NDK="${NDK%/}"
+          fi
+          if [ -z "${NDK:-}" ] || [ ! -d "$NDK" ]; then
+            echo "::error::No Android NDK installed under $SDK/ndk"
+            exit 1
+          fi
+
+          echo "NDK: $NDK"
+          {
+            echo "NDK_HOME=$NDK"
+            echo "ANDROID_NDK_HOME=$NDK"
+            echo "ANDROID_NDK_ROOT=$NDK"
+            echo "NDK_PATH=$NDK"
+          } >> "$GITHUB_ENV"
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
 
       - name: Init Android project
         run: pnpm tauri android init --ci
+
+      - name: Ensure platform + build-tools for the generated project
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
+          GRADLE_FILE="src-tauri/gen/android/app/build.gradle.kts"
+
+          COMPILE_SDK="$(grep -oE 'compileSdk[[:space:]]*=[[:space:]]*[0-9]+' "$GRADLE_FILE" | head -n1 | grep -oE '[0-9]+$' || true)"
+          echo "Generated project compileSdk=${COMPILE_SDK:-<unknown>}"
+
+          if [ -n "${COMPILE_SDK:-}" ] \
+             && [ ! -d "$SDK/platforms/android-$COMPILE_SDK" ] \
+             && [ ! -d "$SDK/platforms/android-$COMPILE_SDK.0" ]; then
+            echo "Installing platform/build-tools for API $COMPILE_SDK"
+            "$SDKMANAGER" --install "platforms;android-$COMPILE_SDK.0" "build-tools;$COMPILE_SDK.0.0" \
+              || "$SDKMANAGER" --install "platforms;android-$COMPILE_SDK" "build-tools;$COMPILE_SDK.0.0"
+          else
+            echo "Platform for API ${COMPILE_SDK:-unknown} already present."
+          fi
 
       - name: Build Android APK
         run: pnpm tauri android build --apk --target aarch64
@@ -157,14 +233,28 @@ jobs:
         run: |
           set -euo pipefail
           SDK="${ANDROID_SDK_ROOT:-${ANDROID_HOME}}"
-          BT="$SDK/build-tools/34.0.0"
+
+          # Resolve build-tools dynamically: the image ships 34.0.0 ... 37.0.0,
+          # so a hardcoded version breaks as soon as that one is dropped.
+          BT="$(ls -d "$SDK"/build-tools/*/ 2>/dev/null | sort -V | tail -n1 || true)"
+          BT="${BT%/}"
+          if [ -z "${BT:-}" ] || [ ! -x "$BT/apksigner" ]; then
+            echo "::error::apksigner not found in any build-tools directory under $SDK/build-tools"
+            ls -1 "$SDK/build-tools" || true
+            exit 1
+          fi
+          echo "Using build-tools: $BT"
+
           APK_DIR="src-tauri/gen/android/app/build/outputs/apk"
           mkdir -p artifacts
 
           echo "== APK outputs =="
           find "$APK_DIR" -name '*.apk' -printf '%p (%s bytes)\n' || true
 
-          CANDIDATE="$(find "$APK_DIR" -name '*.apk' | grep -i 'arm64' | grep -i 'unsigned' | head -n1 || true)"
+          CANDIDATE="$(find "$APK_DIR" -name '*.apk' | grep -iE 'arm64|aarch64' | grep -i 'unsigned' | head -n1 || true)"
+          if [ -z "$CANDIDATE" ]; then
+            CANDIDATE="$(find "$APK_DIR" -name '*.apk' | grep -iE 'arm64|aarch64' | head -n1 || true)"
+          fi
           if [ -z "$CANDIDATE" ]; then
             CANDIDATE="$(find "$APK_DIR" -name '*unsigned*.apk' | head -n1 || true)"
           fi
