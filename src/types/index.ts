@@ -180,10 +180,48 @@ export interface TextSelectionInfo {
   anchorY: number;
 }
 
-export type SidebarTab = 'library' | 'thumbnails' | 'outline' | 'annotations' | 'glossary';
-export type RightPanelTab = 'paragraph' | 'fulldoc' | 'assistant' | 'qa';
+export type SidebarTab = 'library' | 'thumbnails' | 'outline' | 'bookmarks' | 'annotations' | 'glossary';
+export type RightPanelTab = 'paragraph' | 'fulldoc' | 'assistant' | 'mindmap' | 'citations' | 'qa';
 export type ReaderViewMode = 'single' | 'bilingual-side' | 'bilingual-overlay';
 export type PdfCanvasFilter = 'none' | 'dark-invert' | 'sepia' | 'high-contrast';
+export type PageLayoutMode = 'single-page' | 'two-page-spread';
+export type CitationStyle = 'bibtex' | 'gbt7714' | 'apa' | 'ieee';
+export type TtsMode = 'source' | 'translated' | 'bilingual';
+
+export interface PdfBookmark {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  label: string;
+  createdAt: number;
+}
+
+export interface ExtractedPaperMetadata {
+  title: string;
+  authors: string[];
+  year: string;
+  doi?: string;
+  arxivId?: string;
+  venue?: string;
+  references: string[];
+}
+
+export interface ReadingStats {
+  docId: string;
+  totalSeconds: number;
+  visitedPages: number[];
+  lastActiveAt: number;
+}
+
+export interface MindMapNode {
+  id: string;
+  label: string;
+  detail?: string;
+  kind: 'root' | 'group' | 'annotation' | 'term';
+  pageNumber?: number;
+  color?: AnnotationColor;
+  children: MindMapNode[];
+}
 
 export interface SearchMatch {
   id: string;

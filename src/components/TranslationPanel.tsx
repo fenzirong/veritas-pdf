@@ -1,12 +1,14 @@
 /**
  * VeritasPDF — 严谨翻译右栏
  *
- * 四个 Tab：
+ * 六个 Tab：
  *  1. 段落翻译：逐段查看原文 / 译文 / 质检结论，单段翻译、带 QA 反馈的严谨重译，
  *     以及「双风格对照」——同段同时跑严谨直译与学术润色，A/B 并排打分对比。
  *  2. 全篇翻译：启动 / 暂停 / 恢复 / 取消长任务，进度与统计，双语预览与导出。
  *  3. AI精读：结构化精读速览 + 可溯源问答（每条结论都带 [P<n>] 页码引用）。
- *  4. 严谨校验：全局质检汇总，按问题码定位到具体段落并一键跳转重译。
+ *  4. 导图：把批注 / 术语聚合成可缩放、可跳页的思维导图（<MindMapPanel />）。
+ *  5. 引用：元数据识别 + 四种引用格式生成 + 文末参考文献检索（<CitationsPanel />）。
+ *  6. 严谨校验：全局质检汇总，按问题码定位到具体段落并一键跳转重译。
  *
  * 受控组件：任务编排、缓存与持久化都在上层（App / hooks）完成，这里只负责渲染与回调派发。
  * 配色全部走 index.css 的 --vp-* 设计令牌，因此 dark / light / sepia 三套主题自动跟随；
@@ -28,8 +30,10 @@ import {
   FileText,
   Languages,
   Loader2,
+  Network,
   Pause,
   Play,
+  Quote,
   RotateCcw,
   ShieldCheck,
   Sparkles,
@@ -41,14 +45,18 @@ import type {
   ExtractedParagraph,
   FullDocJobStatus,
   FullDocTranslationProgress,
+  GlossaryEntry,
   PaperDigest,
   ParagraphKind,
   ParagraphTranslationResult,
+  PdfAnnotation,
   QAIssue,
   RightPanelTab,
   TranslationConfig,
   TranslationQAReport,
 } from '../types';
+import { CitationsPanel } from './CitationsPanel';
+import { MindMapPanel } from './MindMapPanel';
 import { PaperAssistantPanel } from './PaperAssistantPanel';
 
 /* -------------------------------------------------------------------------- */
@@ -104,6 +112,12 @@ export interface TranslationPanelProps {
   /** 正在生成对照的段落 id */
   comparingIds?: Set<string>;
   onCompareParagraph?: (p: ExtractedParagraph) => void;
+
+  /* ---- 导图 / 引用（可选：缺省时两个新 Tab 以空数据渲染，不会崩） ---- */
+  /** 全文档批注，喂给 <MindMapPanel /> 聚合成树。 */
+  annotations?: PdfAnnotation[];
+  /** 术语表条目，喂给 <MindMapPanel /> 作为「术语」节点来源。 */
+  glossary?: GlossaryEntry[];
 }
 
 /* -------------------------------------------------------------------------- */
@@ -152,6 +166,9 @@ const EMPTY_PROGRESS: FullDocTranslationProgress = {
 const EMPTY_QA_MESSAGES: readonly DocumentQAMessage[] = [];
 const EMPTY_COMPARISONS = new Map<string, DualTranslationComparison>();
 const EMPTY_ID_SET = new Set<string>();
+/** 导图 Tab 的稳定空数组（只读消费，子面板不会就地改写） */
+const EMPTY_ANNOTATIONS: PdfAnnotation[] = [];
+const EMPTY_GLOSSARY: GlossaryEntry[] = [];
 const noop = (): void => {};
 const noopDigestChange = noop;
 const noopMessagesChange = noop;
@@ -196,6 +213,8 @@ const TABS: ReadonlyArray<{ id: RightPanelTab; label: string; icon: ReactNode }>
   { id: 'paragraph', label: '段落翻译', icon: <Languages className="size-3.5" aria-hidden /> },
   { id: 'fulldoc', label: '全篇翻译', icon: <FileText className="size-3.5" aria-hidden /> },
   { id: 'assistant', label: 'AI精读', icon: <Sparkles className="size-3.5" aria-hidden /> },
+  { id: 'mindmap', label: '导图', icon: <Network className="size-3.5" aria-hidden /> },
+  { id: 'citations', label: '引用', icon: <Quote className="size-3.5" aria-hidden /> },
   { id: 'qa', label: '严谨校验', icon: <ShieldCheck className="size-3.5" aria-hidden /> },
 ];
 
@@ -574,6 +593,8 @@ export function TranslationPanel({
   comparisons,
   comparingIds,
   onCompareParagraph,
+  annotations,
+  glossary,
 }: TranslationPanelProps) {
   const progress = fullDocProgress ?? EMPTY_PROGRESS;
 
@@ -673,11 +694,11 @@ export function TranslationPanel({
         </div>
       </header>
 
-      {/* Tab 栏 */}
+      {/* Tab 栏：窄面板下横向滚动，绝不把 6 个 Tab 挤成省略号 */}
       <div
         role="tablist"
         aria-label="翻译面板"
-        className="flex shrink-0 gap-1 border-b px-1.5 pt-1 pb-1.5"
+        className="flex shrink-0 gap-1 overflow-x-auto overscroll-x-contain border-b px-1.5 pt-1 pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{ borderColor: 'var(--vp-border-soft)' }}
       >
         {TABS.map((tab) => {
@@ -691,7 +712,8 @@ export function TranslationPanel({
               aria-selected={selected}
               aria-controls={`translation-panel-${tab.id}`}
               onClick={() => onTabChange(tab.id)}
-              className="vp-btn vp-btn-ghost relative flex-1 gap-1 px-1 py-1.5 text-[11px]"
+              title={tab.label}
+              className="vp-btn vp-btn-ghost relative shrink-0 grow basis-auto gap-1 overflow-hidden whitespace-nowrap px-1.5 py-1.5 text-[11px]"
               style={
                 selected
                   ? {
@@ -781,6 +803,33 @@ export function TranslationPanel({
           ) : (
             <AssistantUnavailable />
           )
+        ) : null}
+
+        {activeTab === 'mindmap' ? (
+          <div
+            id="translation-panel-mindmap"
+            role="tabpanel"
+            aria-labelledby="translation-tab-mindmap"
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <MindMapPanel
+              docTitle={docTitle}
+              annotations={annotations ?? EMPTY_ANNOTATIONS}
+              glossary={glossary ?? EMPTY_GLOSSARY}
+              onJumpToPage={onJumpToPage}
+            />
+          </div>
+        ) : null}
+
+        {activeTab === 'citations' ? (
+          <div
+            id="translation-panel-citations"
+            role="tabpanel"
+            aria-labelledby="translation-tab-citations"
+            className="flex min-h-0 flex-1 flex-col overflow-hidden"
+          >
+            <CitationsPanel docTitle={docTitle} paragraphs={allParagraphs} />
+          </div>
         ) : null}
 
         {activeTab === 'qa' ? (

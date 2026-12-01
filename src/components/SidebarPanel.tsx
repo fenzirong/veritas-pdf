@@ -1,10 +1,11 @@
 /**
  * VeritasPDF — left sidebar shell.
  *
- * Five tabs, modelled on Zotero / PDF Expert's PDF reader sidebar:
+ * Six tabs, modelled on Zotero / PDF Expert's PDF reader sidebar:
  *   library     → document cards (open / sample / delete)
  *   thumbnails  → lazy page thumbnails with jump-to-page + annotation / translation badges
  *   outline     → collapsible PDF bookmark tree
+ *   bookmarks   → page bookmarks + reading-duration / progress stats, inline-renamable labels
  *   annotations → colour + tag filtered, searchable annotation list with inline comments
  *   glossary    → embeds <GlossaryPanel />
  *
@@ -14,10 +15,12 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
+  Bookmark,
   BookMarked,
   Check,
   ChevronDown,
   ChevronRight,
+  Clock,
   Download,
   FileDown,
   FilePlus2,
@@ -43,9 +46,12 @@ import type {
   GlossaryEntry,
   OutlineItem,
   PdfAnnotation,
+  PdfBookmark,
   PdfDocumentMeta,
+  ReadingStats,
   SidebarTab,
 } from '../types';
+import { estimateRemainingMinutes, formatReadingDuration } from '../services/bookmarkStatsService';
 import { GlossaryPanel } from './GlossaryPanel';
 import { ThumbnailsPanel } from './ThumbnailsPanel';
 
@@ -97,12 +103,27 @@ export interface SidebarPanelProps {
 
   /** Mobile sheet close affordance. */
   onClose?: () => void;
+
+  /* ---- 书签与阅读统计（可选：缺省时该书签页降级为说明 + 空列表） ---- */
+  /** 当前文档的书签，渲染前按页码升序排序。 */
+  bookmarks?: PdfBookmark[];
+  /** 当前文档的阅读统计（时长 + 已访问页集合）。 */
+  readingStats?: ReadingStats | null;
+  /** 文档总页数，用于进度条与剩余时间估算。 */
+  totalPages?: number;
+  /** 添加 / 取消当前页书签（快捷键 B）。 */
+  onToggleCurrentBookmark?: () => void;
+  /** 重命名书签便签名；未提供时标签只读。 */
+  onRenameBookmark?: (bookmarkId: string, label: string) => void;
+  /** 删除书签；未提供时隐藏删除按钮。 */
+  onDeleteBookmark?: (bookmarkId: string) => void;
 }
 
 const TABS: ReadonlyArray<{ id: SidebarTab; label: string; Icon: typeof ListTree }> = [
   { id: 'library', label: '书库', Icon: BookMarked },
   { id: 'thumbnails', label: '缩略图', Icon: LayoutGrid },
   { id: 'outline', label: '大纲', Icon: ListTree },
+  { id: 'bookmarks', label: '书签', Icon: Bookmark },
   { id: 'annotations', label: '批注', Icon: Highlighter },
   { id: 'glossary', label: '术语表', Icon: Languages },
 ];
@@ -124,6 +145,9 @@ const TYPE_LABEL: Record<AnnotationType, string> = {
 };
 
 const COLOR_ORDER: readonly AnnotationColor[] = ['yellow', 'green', 'blue', 'pink', 'purple'];
+
+/** 书签列表的稳定空值（未传 `bookmarks` 时复用同一引用，避免 useMemo 每帧失效） */
+const EMPTY_BOOKMARKS: PdfBookmark[] = [];
 
 /** 标签长度上限：徽章要能在一行里放下，且 Anki / Markdown 导出不会撑爆表格 */
 const TAG_MAX_LENGTH = 24;
@@ -953,6 +977,288 @@ function AnnotationsTab({
 }
 
 /* -------------------------------------------------------------------------- */
+/* Bookmarks                                                                  */
+/* -------------------------------------------------------------------------- */
+
+/** 剩余分钟数 → 人类可读；`0` 视作已读完全文。 */
+function formatRemainingMinutes(minutes: number): string {
+  if (!Number.isFinite(minutes) || minutes <= 0) return '已读完';
+  const total = Math.round(minutes);
+  if (total < 60) return `${total} 分钟`;
+  const hours = Math.floor(total / 60);
+  const rest = total % 60;
+  return rest > 0 ? `${hours} 小时 ${rest} 分` : `${hours} 小时`;
+}
+
+interface BookmarkRowProps {
+  bookmark: PdfBookmark;
+  active: boolean;
+  onJump: () => void;
+  /** 未提供时标签只读，点击标签即跳转 */
+  onRename?: (label: string) => void;
+  onDelete?: () => void;
+}
+
+function BookmarkRow({ bookmark, active, onJump, onRename, onDelete }: BookmarkRowProps) {
+  const [editing, setEditing] = useState(false);
+  const [draft, setDraft] = useState(bookmark.label);
+  const committed = useRef(bookmark.label);
+
+  useEffect(() => {
+    committed.current = bookmark.label;
+    setDraft(bookmark.label);
+    setEditing(false);
+  }, [bookmark.label, bookmark.id]);
+
+  const commit = (): void => {
+    setEditing(false);
+    const next = draft.trim();
+    if (!next) {
+      setDraft(committed.current);
+      return;
+    }
+    if (next === committed.current) return;
+    committed.current = next;
+    onRename?.(next);
+  };
+
+  return (
+    <div
+      className={`group rounded-lg border px-2 py-1.5 transition-colors ${
+        active ? 'vp-border vp-surface-2' : 'vp-border-soft vp-surface'
+      }`}
+      style={active ? { boxShadow: 'inset 2px 0 0 var(--vp-accent)' } : undefined}
+    >
+      <div className="flex items-center gap-1.5">
+        <button
+          type="button"
+          className="vp-chip vp-tabular shrink-0 hover:text-[var(--vp-accent-text)]"
+          onClick={onJump}
+          title={`跳转到第 ${bookmark.pageNumber} 页`}
+        >
+          P{bookmark.pageNumber}
+        </button>
+
+        {editing ? (
+          <input
+            autoFocus
+            className="vp-input h-6 min-w-0 flex-1 px-1.5 py-0 text-[12px]"
+            value={draft}
+            maxLength={80}
+            aria-label={`重命名书签 ${bookmark.label}`}
+            onChange={(event) => setDraft(event.target.value)}
+            onBlur={commit}
+            onKeyDown={(event) => {
+              if (event.key === 'Enter') {
+                event.preventDefault();
+                commit();
+              }
+              if (event.key === 'Escape') {
+                event.preventDefault();
+                setDraft(committed.current);
+                setEditing(false);
+              }
+            }}
+          />
+        ) : (
+          <button
+            type="button"
+            className="min-w-0 flex-1 truncate rounded text-left text-[12.5px] leading-snug hover:text-[var(--vp-accent-text)]"
+            title={onRename ? `${bookmark.label}（点击重命名）` : bookmark.label}
+            onClick={onRename ? () => setEditing(true) : onJump}
+          >
+            {bookmark.label}
+          </button>
+        )}
+
+        {onRename && !editing ? (
+          <button
+            type="button"
+            className="vp-btn vp-btn-ghost vp-btn-icon vp-text-muted opacity-0 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
+            title="重命名书签"
+            aria-label={`重命名书签 ${bookmark.label}`}
+            onClick={() => setEditing(true)}
+          >
+            <Pencil size={12} aria-hidden />
+          </button>
+        ) : null}
+
+        {onDelete ? (
+          <button
+            type="button"
+            className="vp-btn vp-btn-ghost vp-btn-icon vp-text-muted"
+            title="删除书签"
+            aria-label={`删除书签 ${bookmark.label}`}
+            onClick={onDelete}
+          >
+            <Trash2 size={12} aria-hidden />
+          </button>
+        ) : null}
+      </div>
+    </div>
+  );
+}
+
+interface BookmarksTabProps {
+  bookmarks: PdfBookmark[];
+  readingStats?: ReadingStats | null;
+  totalPages?: number;
+  currentPage: number;
+  onToggleCurrentBookmark?: () => void;
+  onRenameBookmark?: (bookmarkId: string, label: string) => void;
+  onDeleteBookmark?: (bookmarkId: string) => void;
+  onJumpToPage: (pageNumber: number) => void;
+}
+
+function BookmarksTab({
+  bookmarks,
+  readingStats,
+  totalPages,
+  currentPage,
+  onToggleCurrentBookmark,
+  onRenameBookmark,
+  onDeleteBookmark,
+  onJumpToPage,
+}: BookmarksTabProps) {
+  const sorted = useMemo(
+    () =>
+      bookmarks
+        .slice()
+        .sort(
+          (a, b) =>
+            a.pageNumber - b.pageNumber || a.createdAt - b.createdAt || a.id.localeCompare(b.id),
+        ),
+    [bookmarks],
+  );
+
+  const totalPageCount =
+    typeof totalPages === 'number' && Number.isFinite(totalPages)
+      ? Math.max(0, Math.trunc(totalPages))
+      : 0;
+  const stats = readingStats ?? null;
+  const visitedRaw = stats ? stats.visitedPages.length : 0;
+  const visitedCount = totalPageCount > 0 ? Math.min(visitedRaw, totalPageCount) : visitedRaw;
+  const visitedPercent = totalPageCount > 0 ? Math.round((visitedCount / totalPageCount) * 100) : 0;
+  const remainingMinutes = totalPageCount > 0 ? estimateRemainingMinutes(totalPageCount, visitedCount) : 0;
+  const showStatsCard = stats !== null && totalPageCount > 0;
+  const isCurrentBookmarked = sorted.some((bookmark) => bookmark.pageNumber === currentPage);
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div
+        className="flex shrink-0 flex-col gap-2 border-b p-2.5"
+        style={{ borderColor: 'var(--vp-border-soft)' }}
+      >
+        {showStatsCard && stats ? (
+          <section
+            className="rounded-xl border p-2.5"
+            style={{ borderColor: 'var(--vp-border-soft)', background: 'var(--vp-surface-2)' }}
+            aria-label="阅读进度与时长统计"
+          >
+            <div className="flex items-center gap-1">
+              <Clock size={12} className="vp-text-muted shrink-0" aria-hidden />
+              <span className="vp-text-muted text-[10px] font-semibold tracking-wide uppercase">
+                阅读统计
+              </span>
+              <span className="vp-text-muted vp-tabular ml-auto text-[10px]">
+                最近 {formatRelativeTime(stats.lastActiveAt)}
+              </span>
+            </div>
+
+            <div className="mt-2 grid grid-cols-2 gap-1.5">
+              <div>
+                <p className="vp-text-muted text-[10px]">阅读时长</p>
+                <p className="vp-tabular mt-0.5 text-[14px] leading-tight font-semibold">
+                  {formatReadingDuration(stats.totalSeconds)}
+                </p>
+              </div>
+              <div>
+                <p className="vp-text-muted text-[10px]">预计剩余</p>
+                <p
+                  className="vp-tabular mt-0.5 text-[14px] leading-tight font-semibold"
+                  style={{ color: remainingMinutes > 0 ? 'var(--vp-accent-text)' : 'var(--vp-ok)' }}
+                  title="按每页词量与平均阅读速度估算"
+                >
+                  {formatRemainingMinutes(remainingMinutes)}
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-2">
+              <div className="flex items-center justify-between gap-2 text-[10px]">
+                <span className="vp-text-muted">已读页数</span>
+                <span className="vp-text-muted vp-tabular">
+                  {visitedCount}/{totalPageCount} · {visitedPercent}%
+                </span>
+              </div>
+              <div
+                className="mt-1 h-1.5 w-full overflow-hidden rounded-full"
+                style={{ background: 'var(--vp-surface-3)' }}
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={visitedPercent}
+                aria-label="已读页数进度"
+              >
+                <div
+                  className="h-full rounded-full transition-[width] duration-300 ease-out"
+                  style={{ width: `${visitedPercent}%`, background: 'var(--vp-accent)' }}
+                />
+              </div>
+            </div>
+          </section>
+        ) : null}
+
+        {onToggleCurrentBookmark ? (
+          <button
+            type="button"
+            className="vp-btn vp-btn-primary w-full"
+            onClick={onToggleCurrentBookmark}
+            title="快捷键 B：在当前页添加 / 取消书签"
+          >
+            <Bookmark size={15} aria-hidden />
+            {isCurrentBookmarked ? '取消当前页书签 (B)' : '添加当前页书签 (B)'}
+          </button>
+        ) : null}
+      </div>
+
+      <div className="vp-scroll min-h-0 flex-1 overflow-y-auto p-2">
+        <div className="mb-1.5 flex items-center justify-between px-0.5">
+          <p className="vp-text-muted text-[10px] font-semibold tracking-wide uppercase">书签列表</p>
+          <p className="vp-text-muted vp-tabular text-[10px]">{sorted.length} 条</p>
+        </div>
+
+        {sorted.length === 0 ? (
+          <p className="vp-text-muted p-2 text-xs leading-relaxed">
+            还没有书签。翻到想标记的页，按 B 或点上方按钮即可添加；书签名可点击后直接改写。
+          </p>
+        ) : (
+          <ul className="flex flex-col gap-1.5">
+            {sorted.map((bookmark) => (
+              <li key={bookmark.id}>
+                <BookmarkRow
+                  bookmark={bookmark}
+                  active={bookmark.pageNumber === currentPage}
+                  onJump={() => onJumpToPage(bookmark.pageNumber)}
+                  onRename={
+                    onRenameBookmark
+                      ? (label) => onRenameBookmark(bookmark.id, label)
+                      : undefined
+                  }
+                  onDelete={
+                    onDeleteBookmark ? () => onDeleteBookmark(bookmark.id) : undefined
+                  }
+                />
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* Sidebar                                                                    */
 /* -------------------------------------------------------------------------- */
 
@@ -988,17 +1294,25 @@ export function SidebarPanel({
   onExportAnkiCsv,
   onExportStudyNote,
   onClose,
+  bookmarks,
+  readingStats,
+  totalPages,
+  onToggleCurrentBookmark,
+  onRenameBookmark,
+  onDeleteBookmark,
 }: SidebarPanelProps) {
   /** 缩略图徽章需要稳定引用：未传时给一个空集合，避免每帧新建触发重渲染 */
   const emptyTranslatedPages = useMemo(() => new Set<number>(), []);
   const thumbnailTranslatedPages = translatedPages ?? emptyTranslatedPages;
+  /** 书签同理：稳定空数组，书签页的排序 useMemo 才不会每帧失效 */
+  const stableBookmarks = bookmarks ?? EMPTY_BOOKMARKS;
   return (
     <div
       className="vp-surface flex h-full min-h-0 flex-col border-r"
       style={{ borderColor: 'var(--vp-border)' }}
     >
       <div
-        className="flex shrink-0 items-center gap-1 border-b px-1.5 pt-2 pb-1.5"
+        className="flex shrink-0 items-stretch gap-1 overflow-x-auto overscroll-x-contain border-b px-1.5 pt-2 pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{ borderColor: 'var(--vp-border-soft)' }}
         role="tablist"
         aria-label="侧边栏"
@@ -1011,7 +1325,8 @@ export function SidebarPanel({
               type="button"
               role="tab"
               aria-selected={isActive}
-              className="vp-btn vp-btn-ghost flex-1 flex-col gap-0.5 px-1 py-1.5 text-[11px]"
+              title={label}
+              className="vp-btn vp-btn-ghost flex-1 flex-col gap-0.5 px-1 py-1.5 text-[11px] whitespace-nowrap"
               style={
                 isActive
                   ? {
@@ -1070,6 +1385,19 @@ export function SidebarPanel({
           <div className="vp-scroll min-h-0 flex-1 overflow-y-auto">
             <OutlineTab outline={outline} currentPage={currentPage} onJumpToPage={onJumpToPage} />
           </div>
+        ) : null}
+
+        {tab === 'bookmarks' ? (
+          <BookmarksTab
+            bookmarks={stableBookmarks}
+            readingStats={readingStats}
+            totalPages={totalPages}
+            currentPage={currentPage}
+            onToggleCurrentBookmark={onToggleCurrentBookmark}
+            onRenameBookmark={onRenameBookmark}
+            onDeleteBookmark={onDeleteBookmark}
+            onJumpToPage={onJumpToPage}
+          />
         ) : null}
 
         {tab === 'annotations' ? (

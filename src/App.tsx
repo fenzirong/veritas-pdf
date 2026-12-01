@@ -2,9 +2,11 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent, ReactElement } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
+  Bookmark,
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  CircleHelp,
   Columns2,
   Contrast,
   FileUp,
@@ -22,6 +24,7 @@ import {
   SquareDashed,
   StickyNote,
   Underline,
+  Volume2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
@@ -36,21 +39,39 @@ import type {
   GlossaryEntry,
   NormalizedRect,
   OutlineItem,
+  PageLayoutMode,
   PaperDigest,
   ParagraphTranslationResult,
   PdfAnnotation,
+  PdfBookmark,
   PdfCanvasFilter,
   PdfDocumentMeta,
   ReaderViewMode,
+  ReadingStats,
   RightPanelTab,
   SearchMatch,
   SidebarTab,
   TextSelectionInfo,
   TranslationConfig,
+  TtsMode,
 } from './types';
 import { extractOutline, extractPageTextItems, loadPdfDocument } from './services/pdfService';
 import { reconstructParagraphs } from './services/paragraphExtractor';
 import { searchParagraphs } from './services/searchService';
+import {
+  deleteBookmark,
+  listBookmarks,
+  loadReadingStats,
+  recordReadingTick,
+  toggleBookmark as togglePageBookmark,
+  updateBookmarkLabel,
+} from './services/bookmarkStatsService';
+import {
+  buildTtsQueue,
+  isTtsSupported,
+  TtsController,
+  type TtsQueueItem,
+} from './services/ttsService';
 import { exportAnkiCsv, exportStudyNoteMarkdown } from './services/studyExportService';
 import {
   clearTranslationCache,
@@ -94,6 +115,8 @@ import { SelectionPopover } from './components/SelectionPopover';
 import { SidebarPanel } from './components/SidebarPanel';
 import { TranslationPanel } from './components/TranslationPanel';
 import { SettingsModal } from './components/SettingsModal';
+import { TtsPlayerBar } from './components/TtsPlayerBar';
+import { ShortcutsModal } from './components/ShortcutsModal';
 
 type ReaderTool = 'select' | 'highlight' | 'underline' | 'area' | 'note';
 type MobileSheet = 'none' | 'sidebar' | 'translation';
@@ -147,6 +170,12 @@ const ROTATION_CYCLE: readonly number[] = [0, 90, 180, 270];
 
 /** 全文检索输入防抖，避免逐字符重建整篇索引。 */
 const SEARCH_DEBOUNCE_MS = 220;
+
+/** 阅读统计心跳间隔（秒）：每 10 秒累计一次阅读时长。 */
+const READING_TICK_SECONDS = 10;
+
+/** 朗读默认倍速。 */
+const TTS_DEFAULT_RATE = 1.0;
 
 /** A/B 对比的两套路线：严谨直译 vs 学术流畅变体。 */
 const STRICT_COMPARE_OVERRIDES: Pick<TranslationConfig, 'temperature' | 'strictMode'> = {
@@ -241,11 +270,32 @@ export default function App(): ReactElement {
   const [activeMatchIndex, setActiveMatchIndex] = useState(0);
   const [indexingSearch, setIndexingSearch] = useState(false);
 
+  /* 书签 & 阅读统计 */
+  const [bookmarks, setBookmarks] = useState<PdfBookmark[]>([]);
+  const [readingStats, setReadingStats] = useState<ReadingStats | null>(null);
+
+  /* 页面版式（桌面双页对开） */
+  const [pageLayoutMode, setPageLayoutMode] = useState<PageLayoutMode>('single-page');
+
+  /* 双语朗读（TTS） */
+  const [showTtsBar, setShowTtsBar] = useState(false);
+  const [ttsMode, setTtsMode] = useState<TtsMode>('bilingual');
+  const [ttsRate, setTtsRate] = useState<number>(TTS_DEFAULT_RATE);
+  const [ttsPlaying, setTtsPlaying] = useState(false);
+  const [ttsPaused, setTtsPaused] = useState(false);
+  const [ttsIndex, setTtsIndex] = useState(-1);
+  const [ttsQueue, setTtsQueue] = useState<TtsQueueItem[]>([]);
+
+  /* 快捷键速查弹层 */
+  const [showShortcuts, setShowShortcuts] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fullDocRef = useRef<FullDocTranslator | null>(null);
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const canvasHostRef = useRef<HTMLElement | null>(null);
   const lastSearchSignatureRef = useRef('');
+  /** 朗读引擎：整页共用一个受控实例，按需惰性构造。 */
+  const ttsRef = useRef<TtsController | null>(null);
 
   const showToast = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -253,6 +303,84 @@ export default function App(): ReactElement {
       setStatusToast((curr) => (curr === msg ? null : curr));
     }, 3200);
   }, []);
+
+  /* ---------------------------------------------------------------------- */
+  /* 书签 & 阅读统计                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  const activeDocId = activeDoc?.id ?? null;
+
+  /** 当前页是否已打书签（工具栏图标据此填充琥珀色）。 */
+  const currentPageBookmarked = useMemo(
+    () => bookmarks.some((bookmark) => bookmark.pageNumber === currentPage),
+    [bookmarks, currentPage],
+  );
+
+  /* 换文档：重新水合该书签与阅读统计 */
+  useEffect(() => {
+    if (!activeDocId) {
+      setBookmarks([]);
+      setReadingStats(null);
+      return;
+    }
+    setBookmarks(listBookmarks(activeDocId));
+    setReadingStats(loadReadingStats(activeDocId));
+  }, [activeDocId]);
+
+  /* 阅读心跳：activeDoc + pdfDoc 就绪后每 10 秒累计一次时长（换页重启，保证页码最新） */
+  useEffect(() => {
+    if (!activeDocId || !pdfDoc) return;
+    const timer = window.setInterval(() => {
+      setReadingStats(recordReadingTick(activeDocId, currentPage, READING_TICK_SECONDS));
+    }, READING_TICK_SECONDS * 1000);
+    return () => window.clearInterval(timer);
+  }, [activeDocId, pdfDoc, currentPage]);
+
+  /** 添加 / 取消当前页书签（工具栏按钮与快捷键 B 共用）。 */
+  const toggleBookmark = useCallback(() => {
+    if (!activeDocId || !pdfDoc) {
+      showToast('请先打开一份 PDF 再打书签');
+      return;
+    }
+    const { bookmarks: next, added } = togglePageBookmark(activeDocId, currentPage);
+    setBookmarks(next);
+    showToast(added ? `已添加第 ${currentPage} 页书签` : `已取消第 ${currentPage} 页书签`);
+  }, [activeDocId, pdfDoc, currentPage, showToast]);
+
+  const handleRenameBookmark = useCallback(
+    (bookmarkId: string, label: string) => {
+      if (!activeDocId) return;
+      setBookmarks(updateBookmarkLabel(activeDocId, bookmarkId, label));
+    },
+    [activeDocId],
+  );
+
+  const handleDeleteBookmark = useCallback(
+    (bookmarkId: string) => {
+      if (!activeDocId) return;
+      setBookmarks(deleteBookmark(activeDocId, bookmarkId));
+      showToast('已删除书签');
+    },
+    [activeDocId, showToast],
+  );
+
+  /* ---------------------------------------------------------------------- */
+  /* 双语朗读（TTS）                                                          */
+  /* ---------------------------------------------------------------------- */
+
+  /** 惰性构造朗读引擎，避免每次渲染都 new 一个控制器。 */
+  const getTtsController = useCallback((): TtsController => {
+    if (!ttsRef.current) ttsRef.current = new TtsController();
+    return ttsRef.current;
+  }, []);
+
+  const stopTts = useCallback(() => {
+    ttsRef.current?.stop();
+    setTtsPlaying(false);
+    setTtsPaused(false);
+    setTtsIndex(-1);
+  }, []);
+
 
   /* Viewport & platform detection */
   useEffect(() => {
@@ -528,6 +656,162 @@ export default function App(): ReactElement {
     [annotations, currentPage],
   );
 
+  /* ---------------------------------------------------------------------- */
+  /* 双页对开（桌面）                                                         */
+  /* ---------------------------------------------------------------------- */
+
+  /** 仅桌面可用：移动端屏幕不足以并排两页。 */
+  const spreadActive = !isMobile && pageLayoutMode === 'two-page-spread' && pdfDoc !== null;
+
+  /** 右半页页码：最后一页没有对开页时为 null。 */
+  const nextSpreadPage = useMemo<number | null>(() => {
+    if (!pdfDoc || !spreadActive) return null;
+    const candidate = currentPage + 1;
+    return candidate <= pdfDoc.numPages ? candidate : null;
+  }, [pdfDoc, spreadActive, currentPage]);
+
+  /** 双页模式下翻页步长为 2。 */
+  const pageStep = spreadActive ? 2 : 1;
+
+  const goPrevPage = useCallback(() => {
+    setCurrentPage((p) => Math.max(1, p - pageStep));
+  }, [pageStep]);
+
+  const goNextPage = useCallback(() => {
+    if (!pdfDoc) return;
+    setCurrentPage((p) => Math.min(pdfDoc.numPages, p + pageStep));
+  }, [pdfDoc, pageStep]);
+
+  /* 对开右半页的段落同样按需抽取 */
+  useEffect(() => {
+    if (!pdfDoc || nextSpreadPage === null) return;
+    if (!paragraphsByPage.has(nextSpreadPage)) {
+      void ensurePageParagraphs(pdfDoc, nextSpreadPage);
+    }
+  }, [pdfDoc, nextSpreadPage, paragraphsByPage, ensurePageParagraphs]);
+
+  const nextPageParagraphs = useMemo(
+    () => (nextSpreadPage === null ? [] : paragraphsByPage.get(nextSpreadPage) ?? []),
+    [nextSpreadPage, paragraphsByPage],
+  );
+
+  const nextPageAnnotations = useMemo(
+    () =>
+      nextSpreadPage === null
+        ? []
+        : annotations.filter((a) => a.pageNumber === nextSpreadPage),
+    [annotations, nextSpreadPage],
+  );
+
+  /** 朗读语料：双页模式下按阅读顺序拼上右半页段落。 */
+  const ttsSourceParagraphs = useMemo(
+    () => (nextSpreadPage === null ? pageParagraphs : [...pageParagraphs, ...nextPageParagraphs]),
+    [nextSpreadPage, pageParagraphs, nextPageParagraphs],
+  );
+
+  /* ---------------------------------------------------------------------- */
+  /* 双语朗读（TTS）控制                                                       */
+  /* ---------------------------------------------------------------------- */
+
+  const startTts = useCallback(
+    (mode: TtsMode) => {
+      const queue = buildTtsQueue(ttsSourceParagraphs, translations, mode);
+      setTtsQueue(queue);
+      setShowTtsBar(true);
+
+      if (queue.length === 0) {
+        showToast('当前页暂无可朗读段落（双语模式需先翻译正文）');
+        return;
+      }
+      if (!isTtsSupported()) {
+        showToast('当前环境不支持语音合成（speechSynthesis 不可用）');
+        return;
+      }
+
+      setTtsPlaying(true);
+      setTtsPaused(false);
+      getTtsController().play(queue, 0, ttsRate, {
+        onStartItem: (item, index) => {
+          setTtsIndex(index);
+          /* 正在朗读的段落实时高亮 */
+          setSelectedParagraphId(item.paragraphId);
+        },
+        onEndAll: () => {
+          setTtsPlaying(false);
+          setTtsPaused(false);
+          setTtsIndex(-1);
+        },
+        onError: (message) => {
+          showToast(message);
+          setTtsPlaying(false);
+          setTtsPaused(false);
+        },
+      });
+    },
+    [ttsSourceParagraphs, translations, ttsRate, getTtsController, showToast],
+  );
+
+  const handleTtsPlayPause = useCallback(() => {
+    if (!ttsPlaying) {
+      startTts(ttsMode);
+      return;
+    }
+    const controller = getTtsController();
+    if (ttsPaused) {
+      controller.resume();
+      setTtsPaused(false);
+    } else {
+      controller.pause();
+      setTtsPaused(true);
+    }
+  }, [ttsPlaying, ttsMode, ttsPaused, startTts, getTtsController]);
+
+  const handleTtsModeChange = useCallback(
+    (mode: TtsMode) => {
+      setTtsMode(mode);
+      /* 播放中切模式：按新模式从当前段重排队列 */
+      if (ttsPlaying) startTts(mode);
+      else setTtsQueue(buildTtsQueue(ttsSourceParagraphs, translations, mode));
+    },
+    [ttsPlaying, startTts, ttsSourceParagraphs, translations],
+  );
+
+  const handleTtsRateChange = useCallback((rate: number) => {
+    setTtsRate(rate);
+    ttsRef.current?.setRate(rate);
+  }, []);
+
+  const handleTtsPrev = useCallback(() => {
+    ttsRef.current?.prev();
+  }, []);
+
+  const handleTtsNext = useCallback(() => {
+    ttsRef.current?.next();
+  }, []);
+
+  const handleCloseTts = useCallback(() => {
+    stopTts();
+    setShowTtsBar(false);
+  }, [stopTts]);
+
+  /** 切页 / 换文档即停朗读，避免念到别的页面内容。 */
+  useEffect(() => {
+    stopTts();
+  }, [currentPage, activeDocId, stopTts]);
+
+  /** 卸载时彻底释放语音合成。 */
+  useEffect(
+    () => () => {
+      ttsRef.current?.stop();
+      ttsRef.current = null;
+    },
+    [],
+  );
+
+  const ttsCurrentText =
+    ttsIndex >= 0 && ttsIndex < ttsQueue.length ? ttsQueue[ttsIndex]?.text ?? '' : '';
+
+
   /** 已有译文的页码集合，供侧栏缩略图 / 大纲打「已译」角标。 */
   const translatedPages = useMemo(() => {
     const pages = new Set<number>();
@@ -670,12 +954,22 @@ export default function App(): ReactElement {
           handleCloseSearch();
           return;
         }
+        if (showShortcuts) {
+          setShowShortcuts(false);
+          return;
+        }
         setSelection(null);
         setShowSettings(false);
+      } else if (e.key === '?') {
+        e.preventDefault();
+        setShowShortcuts((prev) => !prev);
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        e.preventDefault();
+        toggleBookmark();
       } else if (e.key === 'ArrowRight' && pdfDoc) {
-        setCurrentPage((p) => Math.min(pdfDoc.numPages, p + 1));
+        goNextPage();
       } else if (e.key === 'ArrowLeft') {
-        setCurrentPage((p) => Math.max(1, p - 1));
+        goPrevPage();
       } else if ((e.ctrlKey || e.metaKey) && (e.key === '=' || e.key === '+')) {
         e.preventDefault();
         setScale((s) => Math.min(2.6, Number((s + 0.15).toFixed(2))));
@@ -689,7 +983,17 @@ export default function App(): ReactElement {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pdfDoc, searchOpen, handleOpenSearch, handleCloseSearch, toggleZenMode]);
+  }, [
+    pdfDoc,
+    searchOpen,
+    showShortcuts,
+    handleOpenSearch,
+    handleCloseSearch,
+    toggleZenMode,
+    toggleBookmark,
+    goPrevPage,
+    goNextPage,
+  ]);
 
   /* File upload handler */
   const handleFileChange = useCallback(
