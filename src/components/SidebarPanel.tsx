@@ -6,8 +6,13 @@
  *   thumbnails  → lazy page thumbnails with jump-to-page + annotation / translation badges
  *   outline     → collapsible PDF bookmark tree
  *   bookmarks   → page bookmarks + reading-duration / progress stats, inline-renamable labels
- *   annotations → colour + tag filtered, searchable annotation list with inline comments
+ *   annotations → colour + tag filtered, searchable annotation list with inline comments,
+ *                 plus the <ImageClipsSection /> gallery when `screenshotClip` is enabled
  *   glossary    → embeds <GlossaryPanel />
+ *
+ * `library` and `outline` are always present; the other four are gated by
+ * `FeatureFlags` so a stripped-down preset (see `services/featureFlags.ts`) can
+ * hide whole panels without touching <App />.
  *
  * The component is fully controlled: all persistence and navigation live in <App />.
  */
@@ -43,16 +48,20 @@ import type {
   AnnotationColor,
   AnnotationType,
   ExtractedParagraph,
+  FeatureFlags,
   GlossaryEntry,
   OutlineItem,
   PdfAnnotation,
   PdfBookmark,
   PdfDocumentMeta,
+  PdfImageClip,
   ReadingStats,
   SidebarTab,
 } from '../types';
 import { estimateRemainingMinutes, formatReadingDuration } from '../services/bookmarkStatsService';
+import { resolveFeatureFlags } from '../services/featureFlags';
 import { GlossaryPanel } from './GlossaryPanel';
+import { ImageClipsSection } from './ImageClipsSection';
 import { ThumbnailsPanel } from './ThumbnailsPanel';
 
 export interface SidebarPanelProps {
@@ -117,6 +126,18 @@ export interface SidebarPanelProps {
   onRenameBookmark?: (bookmarkId: string, label: string) => void;
   /** 删除书签；未提供时隐藏删除按钮。 */
   onDeleteBookmark?: (bookmarkId: string) => void;
+
+  /* ---- 模块化功能开关（可选：缺省时全部按满配解析，行为与之前一致） ---- */
+  /** 上层持久化的功能开关；缺省 / 字段缺失的项回落到 `DEFAULT_FEATURE_FLAGS`。 */
+  features?: FeatureFlags;
+
+  /* ---- 截图剪藏（可选：`screenshotClip` 开启且有值时嵌入批注页） ---- */
+  /** 当前文档的图像摘录（公式 / 图表裁剪卡片）。 */
+  imageClips?: PdfImageClip[];
+  /** 改写某条摘录的说明文字。 */
+  onUpdateClipCaption?: (clipId: string, caption: string) => void;
+  /** 删除某条摘录。 */
+  onDeleteClip?: (clipId: string) => void;
 }
 
 const TABS: ReadonlyArray<{ id: SidebarTab; label: string; Icon: typeof ListTree }> = [
@@ -148,6 +169,27 @@ const COLOR_ORDER: readonly AnnotationColor[] = ['yellow', 'green', 'blue', 'pin
 
 /** 书签列表的稳定空值（未传 `bookmarks` 时复用同一引用，避免 useMemo 每帧失效） */
 const EMPTY_BOOKMARKS: PdfBookmark[] = [];
+
+/** 可选回调的稳定空实现：截图剪藏的回调未注入时不做事，也不新建函数引用。 */
+const noop = (): void => {};
+
+/**
+ * Tab → 功能开关映射。
+ * `library` / `outline` 是阅读器骨架，恒可见；其余四个由 `FeatureFlags` 决定。
+ * 返回值 `null` 表示「恒可见」。
+ */
+function tabFlagFor(tab: SidebarTab): keyof FeatureFlags | null {
+  switch (tab) {
+    case 'thumbnails':
+      return 'thumbnails';
+    case 'bookmarks':
+      return 'bookmarksAndStats';
+    case 'glossary':
+      return 'glossary';
+    default:
+      return null;
+  }
+}
 
 /** 标签长度上限：徽章要能在一行里放下，且 Anki / Markdown 导出不会撑爆表格 */
 const TAG_MAX_LENGTH = 24;
@@ -681,6 +723,10 @@ interface AnnotationsTabProps {
   onImportAnnotations: (json: string) => void;
   onExportStudyNote?: () => void;
   onExportAnkiCsv?: () => void;
+  /** 截图剪藏：仅在 `screenshotClip` 开启且上层确实传了数组时才有值。 */
+  imageClips?: PdfImageClip[];
+  onUpdateClipCaption?: (clipId: string, caption: string) => void;
+  onDeleteClip?: (clipId: string) => void;
 }
 
 function AnnotationsTab({
@@ -697,6 +743,9 @@ function AnnotationsTab({
   onImportAnnotations,
   onExportStudyNote,
   onExportAnkiCsv,
+  imageClips,
+  onUpdateClipCaption,
+  onDeleteClip,
 }: AnnotationsTabProps) {
   const [colorFilter, setColorFilter] = useState<AnnotationColor | 'all'>('all');
   const [tagFilter, setTagFilter] = useState<string | null>(null);
@@ -943,6 +992,18 @@ function AnnotationsTab({
       </div>
 
       <div className="vp-scroll min-h-0 flex-1 overflow-y-auto p-2">
+        {/* 截图剪藏画廊：公式 / 图表裁剪卡片排在批注列表之上 */}
+        {imageClips ? (
+          <div className="mb-2">
+            <ImageClipsSection
+              clips={imageClips}
+              onJumpToPage={onJumpToPage}
+              onUpdateCaption={onUpdateClipCaption ?? noop}
+              onDeleteClip={onDeleteClip ?? noop}
+            />
+          </div>
+        ) : null}
+
         {filtered.length === 0 ? (
           <p className="vp-text-muted p-2 text-xs leading-relaxed">
             {annotations.length === 0
@@ -1300,12 +1361,47 @@ export function SidebarPanel({
   onToggleCurrentBookmark,
   onRenameBookmark,
   onDeleteBookmark,
+  features,
+  imageClips,
+  onUpdateClipCaption,
+  onDeleteClip,
 }: SidebarPanelProps) {
   /** 缩略图徽章需要稳定引用：未传时给一个空集合，避免每帧新建触发重渲染 */
   const emptyTranslatedPages = useMemo(() => new Set<number>(), []);
   const thumbnailTranslatedPages = translatedPages ?? emptyTranslatedPages;
   /** 书签同理：稳定空数组，书签页的排序 useMemo 才不会每帧失效 */
   const stableBookmarks = bookmarks ?? EMPTY_BOOKMARKS;
+
+  /** 合并后的功能开关：未注入 / 缺字段一律回落到默认满配。 */
+  const flags = useMemo(() => resolveFeatureFlags(features), [features]);
+
+  /**
+   * 侧栏 Tab 可见性：
+   *   library / outline        → 恒可见（阅读器骨架）
+   *   thumbnails               → flags.thumbnails
+   *   bookmarks                → flags.bookmarksAndStats
+   *   annotations              → flags.annotations || flags.screenshotClip
+   *   glossary                 → flags.glossary
+   */
+  const visibleTabs = useMemo(
+    () =>
+      TABS.filter(({ id }) => {
+        if (id === 'annotations') return flags.annotations || flags.screenshotClip;
+        const flagKey = tabFlagFor(id);
+        return flagKey === null ? true : flags[flagKey];
+      }),
+    [flags],
+  );
+
+  /** 内容区同样跟随可见性：开关关掉的 Tab 即使仍是 `tab` 状态也不渲染面板。 */
+  const isTabVisible = useMemo(() => {
+    const ids = new Set<SidebarTab>(visibleTabs.map(({ id }) => id));
+    return (id: SidebarTab): boolean => ids.has(id);
+  }, [visibleTabs]);
+
+  /** 截图剪藏只在开关开启且上层给了数组时嵌入批注页。 */
+  const clipsForAnnotations = flags.screenshotClip ? imageClips : undefined;
+
   return (
     <div
       className="vp-surface flex h-full min-h-0 flex-col border-r"
@@ -1317,7 +1413,7 @@ export function SidebarPanel({
         role="tablist"
         aria-label="侧边栏"
       >
-        {TABS.map(({ id, label, Icon }) => {
+        {visibleTabs.map(({ id, label, Icon }) => {
           const isActive = tab === id;
           return (
             <button
@@ -1369,7 +1465,7 @@ export function SidebarPanel({
           </div>
         ) : null}
 
-        {tab === 'thumbnails' ? (
+        {tab === 'thumbnails' && isTabVisible('thumbnails') ? (
           <div className="flex min-h-0 flex-1 flex-col">
             <ThumbnailsPanel
               pdfDocument={pdfDocument ?? null}
@@ -1387,7 +1483,7 @@ export function SidebarPanel({
           </div>
         ) : null}
 
-        {tab === 'bookmarks' ? (
+        {tab === 'bookmarks' && isTabVisible('bookmarks') ? (
           <BookmarksTab
             bookmarks={stableBookmarks}
             readingStats={readingStats}
@@ -1400,7 +1496,7 @@ export function SidebarPanel({
           />
         ) : null}
 
-        {tab === 'annotations' ? (
+        {tab === 'annotations' && isTabVisible('annotations') ? (
           <AnnotationsTab
             annotations={annotations}
             selectedAnnotationId={selectedAnnotationId}
@@ -1415,10 +1511,13 @@ export function SidebarPanel({
             onImportAnnotations={onImportAnnotations}
             onExportStudyNote={onExportStudyNote}
             onExportAnkiCsv={onExportAnkiCsv}
+            imageClips={clipsForAnnotations}
+            onUpdateClipCaption={onUpdateClipCaption}
+            onDeleteClip={onDeleteClip}
           />
         ) : null}
 
-        {tab === 'glossary' ? (
+        {tab === 'glossary' && isTabVisible('glossary') ? (
           <div className="vp-scroll min-h-0 flex-1 overflow-y-auto">
             <GlossaryPanel
               docId={glossaryDocId ?? ''}
@@ -1432,7 +1531,7 @@ export function SidebarPanel({
         ) : null}
       </div>
 
-      {tab === 'glossary' && glossaryDocId ? (
+      {tab === 'glossary' && isTabVisible('glossary') && glossaryDocId ? (
         <p
           className="vp-text-muted shrink-0 border-t px-3 py-2 text-[10.5px] leading-relaxed"
           style={{ borderColor: 'var(--vp-border-soft)' }}

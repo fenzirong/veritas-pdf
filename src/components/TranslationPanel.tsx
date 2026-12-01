@@ -43,6 +43,7 @@ import type {
   DocumentQAMessage,
   DualTranslationComparison,
   ExtractedParagraph,
+  FeatureFlags,
   FullDocJobStatus,
   FullDocTranslationProgress,
   GlossaryEntry,
@@ -55,6 +56,7 @@ import type {
   TranslationConfig,
   TranslationQAReport,
 } from '../types';
+import { resolveFeatureFlags } from '../services/featureFlags';
 import { CitationsPanel } from './CitationsPanel';
 import { MindMapPanel } from './MindMapPanel';
 import { PaperAssistantPanel } from './PaperAssistantPanel';
@@ -118,6 +120,10 @@ export interface TranslationPanelProps {
   annotations?: PdfAnnotation[];
   /** 术语表条目，喂给 <MindMapPanel /> 作为「术语」节点来源。 */
   glossary?: GlossaryEntry[];
+
+  /* ---- 模块化功能开关（可选：缺省时按满配解析，行为与之前一致） ---- */
+  /** 上层持久化的功能开关；缺省 / 缺失字段回落到 `DEFAULT_FEATURE_FLAGS`。 */
+  features?: FeatureFlags;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -217,6 +223,16 @@ const TABS: ReadonlyArray<{ id: RightPanelTab; label: string; icon: ReactNode }>
   { id: 'citations', label: '引用', icon: <Quote className="size-3.5" aria-hidden /> },
   { id: 'qa', label: '严谨校验', icon: <ShieldCheck className="size-3.5" aria-hidden /> },
 ];
+
+/** Tab → 功能开关映射：右栏每个 Tab 都由恰好一个 `FeatureFlags` 布尔值控制可见性。 */
+const TAB_FLAG: Record<RightPanelTab, keyof FeatureFlags> = {
+  paragraph: 'paragraphTranslation',
+  fulldoc: 'fullDocTranslation',
+  assistant: 'aiPaperAssistant',
+  mindmap: 'mindMap',
+  citations: 'citations',
+  qa: 'translationQA',
+};
 
 type QaFilter = 'all' | 'issues';
 
@@ -595,8 +611,21 @@ export function TranslationPanel({
   onCompareParagraph,
   annotations,
   glossary,
+  features,
 }: TranslationPanelProps) {
   const progress = fullDocProgress ?? EMPTY_PROGRESS;
+
+  /** 合并后的功能开关：未注入 / 缺字段一律回落到默认满配。 */
+  const flags = useMemo(() => resolveFeatureFlags(features), [features]);
+
+  /** 可见 Tab：按 `TAB_FLAG` 逐个查开关，关掉的功能整块消失。 */
+  const visibleTabs = useMemo(() => TABS.filter((tab) => flags[TAB_FLAG[tab.id]]), [flags]);
+
+  /** 内容区同样跟随开关：某个 Tab 被关掉后即便仍是 `activeTab` 也不渲染面板。 */
+  const isTabEnabled = useMemo(
+    () => (id: RightPanelTab): boolean => flags[TAB_FLAG[id]],
+    [flags],
+  );
 
   /** paragraphId -> paragraph，用于 QA 面板反查原文与页码 */
   const paragraphById = useMemo(() => {
@@ -701,7 +730,7 @@ export function TranslationPanel({
         className="flex shrink-0 gap-1 overflow-x-auto overscroll-x-contain border-b px-1.5 pt-1 pb-1.5 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         style={{ borderColor: 'var(--vp-border-soft)' }}
       >
-        {TABS.map((tab) => {
+        {visibleTabs.map((tab) => {
           const selected = activeTab === tab.id;
           return (
             <button
@@ -744,7 +773,7 @@ export function TranslationPanel({
 
       {/* Tab 内容 */}
       <div className="flex min-h-0 flex-1 flex-col">
-        {activeTab === 'paragraph' ? (
+        {activeTab === 'paragraph' && isTabEnabled('paragraph') ? (
           <ParagraphTabView
             pageParagraphs={pageParagraphs}
             translations={translations}
@@ -759,10 +788,12 @@ export function TranslationPanel({
             comparisons={comparisons}
             comparingIds={comparingIds}
             onCompareParagraph={onCompareParagraph}
+            enableDualStyleCompare={flags.dualStyleCompare}
+            enableQa={flags.translationQA}
           />
         ) : null}
 
-        {activeTab === 'fulldoc' ? (
+        {activeTab === 'fulldoc' && isTabEnabled('fulldoc') ? (
           <FullDocTabView
             progress={progress}
             progressPercent={progressPercent}
@@ -785,7 +816,7 @@ export function TranslationPanel({
           />
         ) : null}
 
-        {activeTab === 'assistant' ? (
+        {activeTab === 'assistant' && isTabEnabled('assistant') ? (
           config ? (
             <div id="translation-panel-assistant" role="tabpanel" aria-labelledby="translation-tab-assistant" className="flex min-h-0 flex-1 flex-col">
               <PaperAssistantPanel
@@ -805,7 +836,7 @@ export function TranslationPanel({
           )
         ) : null}
 
-        {activeTab === 'mindmap' ? (
+        {activeTab === 'mindmap' && isTabEnabled('mindmap') ? (
           <div
             id="translation-panel-mindmap"
             role="tabpanel"
@@ -821,7 +852,7 @@ export function TranslationPanel({
           </div>
         ) : null}
 
-        {activeTab === 'citations' ? (
+        {activeTab === 'citations' && isTabEnabled('citations') ? (
           <div
             id="translation-panel-citations"
             role="tabpanel"
@@ -832,7 +863,7 @@ export function TranslationPanel({
           </div>
         ) : null}
 
-        {activeTab === 'qa' ? (
+        {activeTab === 'qa' && isTabEnabled('qa') ? (
           <QaTabView
             summary={qaSummary}
             results={translatedResults}
@@ -865,6 +896,10 @@ interface ParagraphTabProps {
   comparisons?: Map<string, DualTranslationComparison>;
   comparingIds?: Set<string>;
   onCompareParagraph?: (p: ExtractedParagraph) => void;
+  /** `flags.dualStyleCompare`：关掉时隐藏「双风格对照」按钮与已生成的 A/B 卡片。 */
+  enableDualStyleCompare: boolean;
+  /** `flags.translationQA`：关掉时隐藏质检徽章、质检明细与「严谨重试」入口。 */
+  enableQa: boolean;
 }
 
 function ParagraphTabView({
@@ -881,6 +916,8 @@ function ParagraphTabView({
   comparisons,
   comparingIds,
   onCompareParagraph,
+  enableDualStyleCompare,
+  enableQa,
 }: ParagraphTabProps) {
   const [expandedQa, setExpandedQa] = useState<Record<string, boolean>>({});
   const [expandedText, setExpandedText] = useState<Record<string, boolean>>({});
@@ -935,9 +972,11 @@ function ParagraphTabView({
               const selected = selectedParagraphId === paragraph.id;
               const qaExpanded = Boolean(expandedQa[paragraph.id]);
               const textExpanded = Boolean(expandedText[paragraph.id]);
-              const needsStrictRetry = result ? hasBlockingIssues(result.qa) : false;
+              // 质检关闭时既不显示「需复核」徽章，也不提供带 QA 反馈的严谨重试
+              const needsStrictRetry = enableQa && result ? hasBlockingIssues(result.qa) : false;
               const comparison = (comparisons ?? EMPTY_COMPARISONS).get(paragraph.id);
               const comparing = (comparingIds ?? EMPTY_ID_SET).has(paragraph.id);
+              const canCompare = enableDualStyleCompare && Boolean(onCompareParagraph);
 
               const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -978,11 +1017,13 @@ function ParagraphTabView({
                       ) : null}
                       <div className="ml-auto flex items-center gap-1">
                         {result ? (
-                          <QaBadge
-                            qa={result.qa}
-                            expanded={qaExpanded}
-                            onToggle={() => toggleQa(paragraph.id)}
-                          />
+                          enableQa ? (
+                            <QaBadge
+                              qa={result.qa}
+                              expanded={qaExpanded}
+                              onToggle={() => toggleQa(paragraph.id)}
+                            />
+                          ) : null
                         ) : busy ? (
                           <Badge tone="accent">
                             <Loader2 className="size-3 animate-spin" aria-hidden />
@@ -1045,7 +1086,7 @@ function ParagraphTabView({
                             {new Date(result.translatedAt).toLocaleTimeString('zh-CN')}
                           </span>
                         </p>
-                        <QaIssueList issues={qaExpanded ? result.qa.issues : []} />
+                        <QaIssueList issues={enableQa && qaExpanded ? result.qa.issues : []} />
                       </div>
                     ) : null}
 
@@ -1083,11 +1124,11 @@ function ParagraphTabView({
                         </ActionButton>
                       ) : null}
 
-                      {onCompareParagraph ? (
+                      {canCompare ? (
                         <ActionButton
                           variant="ghost"
                           busy={comparing}
-                          onClick={() => onCompareParagraph(paragraph)}
+                          onClick={() => onCompareParagraph?.(paragraph)}
                           title="同段并行生成两版译文：严谨直译 vs 学术润色，并对两版分别打分"
                           className="text-[11px]"
                         >
@@ -1097,7 +1138,9 @@ function ParagraphTabView({
                       ) : null}
                     </div>
 
-                    {comparison ? <ComparisonCard comparison={comparison} /> : null}
+                    {comparison && enableDualStyleCompare ? (
+                      <ComparisonCard comparison={comparison} />
+                    ) : null}
                   </article>
                 </li>
               );

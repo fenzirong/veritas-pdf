@@ -18,12 +18,17 @@ import {
   Menu,
   MousePointer2,
   PanelRight,
+  PenTool,
   RotateCw,
+  ScanLine,
+  Scissors,
   Search,
   Settings,
   SquareDashed,
   StickyNote,
+  Trash2,
   Underline,
+  Undo2,
   Volume2,
   ZoomIn,
   ZoomOut,
@@ -35,8 +40,10 @@ import type {
   DocumentQAMessage,
   DualTranslationComparison,
   ExtractedParagraph,
+  FeatureFlags,
   FullDocTranslationProgress,
   GlossaryEntry,
+  InkStroke,
   NormalizedRect,
   OutlineItem,
   PageLayoutMode,
@@ -46,6 +53,7 @@ import type {
   PdfBookmark,
   PdfCanvasFilter,
   PdfDocumentMeta,
+  PdfImageClip,
   ReaderViewMode,
   ReadingStats,
   RightPanelTab,
@@ -97,6 +105,17 @@ import {
   updateDocumentMeta,
 } from './services/storageService';
 import { createSampleAcademicPdf } from './services/samplePdfGenerator';
+import { resolveFeatureFlags } from './services/featureFlags';
+import {
+  clearPageInkStrokes,
+  deleteImageClip,
+  listImageClips,
+  listInkStrokes,
+  saveImageClip,
+  saveInkStroke,
+  undoLastInkStroke,
+  updateImageClipCaption,
+} from './services/inkClipService';
 import { translateParagraph, type TranslationCachePort } from './services/translationEngine';
 import {
   exportBilingualHtml,
@@ -110,6 +129,7 @@ import {
   type PlatformInfoSnapshot,
 } from './services/platformBridge';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
+import type { InkStrokeDraft, PdfPageTool } from './components/PdfPageCanvas';
 import { SearchBar } from './components/SearchBar';
 import { SelectionPopover } from './components/SelectionPopover';
 import { SidebarPanel } from './components/SidebarPanel';
@@ -117,8 +137,10 @@ import { TranslationPanel } from './components/TranslationPanel';
 import { SettingsModal } from './components/SettingsModal';
 import { TtsPlayerBar } from './components/TtsPlayerBar';
 import { ShortcutsModal } from './components/ShortcutsModal';
+import { PomodoroWidget } from './components/PomodoroWidget';
 
-type ReaderTool = 'select' | 'highlight' | 'underline' | 'area' | 'note';
+/** 画布工具：与 `PdfPageCanvas` 的 `PdfPageTool` 共享同一份联合类型。 */
+type ReaderTool = PdfPageTool;
 type MobileSheet = 'none' | 'sidebar' | 'translation';
 
 const INITIAL_FULLDOC_PROGRESS: FullDocTranslationProgress = {
@@ -147,6 +169,57 @@ const CACHE_PORT: TranslationCachePort = {
   get: getCachedTranslation,
   set: setCachedTranslation,
 };
+
+/* -------------------------------------------------------------------------- */
+/* 功能开关 → UI 分区映射                                                      */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 侧栏 Tab 归属的功能开关；`null` 表示阅读器骨架，恒可见。
+ * `annotations` 页同时承载图像摘录，`screenshotClip` 也能撑起它。
+ */
+const SIDEBAR_TAB_FEATURE: Record<SidebarTab, keyof FeatureFlags | null> = {
+  library: null,
+  thumbnails: 'thumbnails',
+  outline: null,
+  bookmarks: 'bookmarksAndStats',
+  annotations: 'annotations',
+  glossary: 'glossary',
+};
+
+/** 右侧面板 Tab 与开关的一一对应（顺序即回退时的优先级）。 */
+const RIGHT_TAB_FEATURE: Record<RightPanelTab, keyof FeatureFlags> = {
+  paragraph: 'paragraphTranslation',
+  fulldoc: 'fullDocTranslation',
+  assistant: 'aiPaperAssistant',
+  mindmap: 'mindMap',
+  citations: 'citations',
+  qa: 'translationQA',
+};
+
+const RIGHT_TAB_ORDER: readonly RightPanelTab[] = [
+  'paragraph',
+  'fulldoc',
+  'assistant',
+  'mindmap',
+  'citations',
+  'qa',
+];
+
+/** 画布工具 → 功能开关；`select` 是兜底工具，永不被关掉。 */
+const TOOL_FEATURE: Record<ReaderTool, keyof FeatureFlags | null> = {
+  select: null,
+  highlight: 'annotations',
+  underline: 'annotations',
+  area: 'annotations',
+  note: 'annotations',
+  ink: 'inkDrawing',
+  clip: 'screenshotClip',
+};
+
+/** 手写笔迹默认画笔属性（与标注色同名，画布侧负责映射成可绘制色值）。 */
+const INK_DEFAULT_WIDTH = 2;
+const INK_DEFAULT_OPACITY = 1;
 
 /** A4 纵向宽度（pt）——「适应宽度」按它把可用像素换算成缩放比。 */
 const PAGE_WIDTH_PT = 612;
@@ -207,6 +280,12 @@ export default function App(): ReactElement {
   const [isMobile, setIsMobile] = useState<boolean>(() => isMobileViewport());
   const [showSettings, setShowSettings] = useState(false);
 
+  /**
+   * 19 项功能开关的唯一解析入口：设置里缺字段 / 旧版本持久化数据一律补满配，
+   * 之后所有工具栏、面板、快捷键都只看这一个 `features`。
+   */
+  const features = useMemo(() => resolveFeatureFlags(settings.features), [settings.features]);
+
   /* Layout state */
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [rightPanelOpen, setRightPanelOpen] = useState(true);
@@ -245,6 +324,64 @@ export default function App(): ReactElement {
     () => loadSettings().defaultAnnotationColor,
   );
   const [selection, setSelection] = useState<TextSelectionInfo | null>(null);
+
+  /* 手写墨迹 / 截图剪藏 / 阅读标尺（均为文档级本地数据） */
+  const [inkStrokes, setInkStrokes] = useState<InkStroke[]>([]);
+  const [imageClips, setImageClips] = useState<PdfImageClip[]>([]);
+  const [readingRulerActive, setReadingRulerActive] = useState(false);
+
+  /* ---------------------------------------------------------------------- */
+  /* 功能开关派生视图 & 关闭后的自动回退                                        */
+  /* ---------------------------------------------------------------------- */
+
+  /** 侧栏 Tab 在当前开关组合下是否可见（`annotations` 页由标注或截图剪藏撑起）。 */
+  const isSidebarTabEnabled = useCallback(
+    (tab: SidebarTab): boolean => {
+      if (tab === 'annotations') return features.annotations || features.screenshotClip;
+      const key = SIDEBAR_TAB_FEATURE[tab];
+      return key === null ? true : features[key];
+    },
+    [features],
+  );
+
+  /** 已启用的右侧面板 Tab（顺序即默认回退顺序）。 */
+  const enabledRightTabs = useMemo<RightPanelTab[]>(
+    () => RIGHT_TAB_ORDER.filter((tab) => features[RIGHT_TAB_FEATURE[tab]]),
+    [features],
+  );
+
+  const rightPanelAvailable = enabledRightTabs.length > 0;
+
+  const isToolEnabled = useCallback(
+    (tool: ReaderTool): boolean => {
+      const key = TOOL_FEATURE[tool];
+      return key === null ? true : features[key];
+    },
+    [features],
+  );
+
+  /* 侧栏：当前 Tab 被关掉 → 退回书库（阅读器骨架恒可见） */
+  useEffect(() => {
+    if (!isSidebarTabEnabled(sidebarTab)) setSidebarTab('library');
+  }, [sidebarTab, isSidebarTabEnabled]);
+
+  /* 右栏：当前 Tab 被关掉 → 落到第一个可用 Tab；一个都不剩就整块收起 */
+  useEffect(() => {
+    if (!rightPanelAvailable) {
+      setRightPanelOpen(false);
+      setMobileSheet((sheet) => (sheet === 'translation' ? 'none' : sheet));
+      return;
+    }
+    if (!features[RIGHT_TAB_FEATURE[rightTab]]) {
+      const first = enabledRightTabs[0];
+      if (first) setRightTab(first);
+    }
+  }, [rightPanelAvailable, enabledRightTabs, rightTab, features]);
+
+  /* 画布工具：ink / clip / 标注工具被关掉时回到选择工具 */
+  useEffect(() => {
+    if (!isToolEnabled(activeTool)) setActiveTool('select');
+  }, [activeTool, isToolEnabled]);
 
   /* Translations */
   const [translations, setTranslations] = useState<Map<string, ParagraphTranslationResult>>(
@@ -326,6 +463,117 @@ export default function App(): ReactElement {
     setBookmarks(listBookmarks(activeDocId));
     setReadingStats(loadReadingStats(activeDocId));
   }, [activeDocId]);
+
+  /* ---------------------------------------------------------------------- */
+  /* 手写墨迹 & 图像摘录                                                      */
+  /* ---------------------------------------------------------------------- */
+
+  /* 换文档：重新水合该书的手写笔迹与截图摘录 */
+  useEffect(() => {
+    if (!activeDocId) {
+      setInkStrokes([]);
+      setImageClips([]);
+      return;
+    }
+    setInkStrokes(listInkStrokes(activeDocId));
+    setImageClips(listImageClips(activeDocId));
+  }, [activeDocId]);
+
+  /** 画布只接收本页笔画；其他页的笔迹留在状态里等翻回去。 */
+  const pageInkStrokes = useMemo(
+    () => inkStrokes.filter((stroke) => stroke.pageNumber === currentPage),
+    [inkStrokes, currentPage],
+  );
+
+  /** 画布提交一笔手写：补 id / 文档 / 页码后落盘，并把新的全量列表回灌状态。 */
+  const handleAddInkStroke = useCallback(
+    (draft: InkStrokeDraft, pageNumber: number) => {
+      if (!activeDocId) {
+        showToast('请先打开一份 PDF 再手写批注');
+        return;
+      }
+      const next = saveInkStroke({
+        id: makeId('ink'),
+        docId: activeDocId,
+        pageNumber,
+        color: draft.color,
+        width: Number.isFinite(draft.width) && draft.width > 0 ? draft.width : INK_DEFAULT_WIDTH,
+        opacity: Number.isFinite(draft.opacity) ? draft.opacity : INK_DEFAULT_OPACITY,
+        points: draft.points,
+        createdAt: Date.now(),
+      });
+      if (next.length === 0) {
+        showToast('笔迹保存失败：点序列为空');
+        return;
+      }
+      setInkStrokes(next);
+    },
+    [activeDocId, showToast],
+  );
+
+  const handleUndoInkStroke = useCallback(() => {
+    if (!activeDocId) return;
+    const remaining = undoLastInkStroke(activeDocId, currentPage);
+    setInkStrokes(remaining);
+    showToast(
+      remaining.some((stroke) => stroke.pageNumber === currentPage)
+        ? '已撤销上一笔手写'
+        : '本页手写已全部撤销',
+    );
+  }, [activeDocId, currentPage, showToast]);
+
+  const handleClearPageInk = useCallback(() => {
+    if (!activeDocId) return;
+    if (!inkStrokes.some((stroke) => stroke.pageNumber === currentPage)) {
+      showToast('本页没有手写笔迹');
+      return;
+    }
+    setInkStrokes(clearPageInkStrokes(activeDocId, currentPage));
+    showToast(`已清除第 ${currentPage} 页的手写笔迹`);
+  }, [activeDocId, currentPage, inkStrokes, showToast]);
+
+  /** 画布框选完成 → 落盘一条图像摘录。 */
+  const handleCreateImageClip = useCallback(
+    (rect: NormalizedRect, dataUrl: string, pageNumber: number) => {
+      if (!activeDocId) {
+        showToast('请先打开一份 PDF 再截图摘录');
+        return;
+      }
+      const next = saveImageClip({
+        id: makeId('clip'),
+        docId: activeDocId,
+        pageNumber,
+        rect,
+        dataUrl,
+        caption: '',
+        createdAt: Date.now(),
+      });
+      if (next.length === 0) {
+        showToast('截图保存失败：图像数据不可用');
+        return;
+      }
+      setImageClips(next);
+      showToast(`已保存第 ${pageNumber} 页截图摘录（批注页可查看）`);
+    },
+    [activeDocId, showToast],
+  );
+
+  const handleUpdateClipCaption = useCallback(
+    (clipId: string, caption: string) => {
+      if (!activeDocId) return;
+      setImageClips(updateImageClipCaption(activeDocId, clipId, caption));
+    },
+    [activeDocId],
+  );
+
+  const handleDeleteClip = useCallback(
+    (clipId: string) => {
+      if (!activeDocId) return;
+      setImageClips(deleteImageClip(activeDocId, clipId));
+      showToast('已删除图像摘录');
+    },
+    [activeDocId, showToast],
+  );
 
   /* 阅读心跳：activeDoc + pdfDoc 就绪后每 10 秒累计一次时长（换页重启，保证页码最新） */
   useEffect(() => {
@@ -942,8 +1190,9 @@ export default function App(): ReactElement {
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
       if (inInput) return;
 
-      /* Ctrl/⌘ + F：全文搜索（优先级最高，任何模式下都能唤起） */
+      /* Ctrl/⌘ + F：全文搜索（仅在 fullTextSearch 开启时接管） */
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        if (!features.fullTextSearch) return;
         e.preventDefault();
         handleOpenSearch();
         return;
@@ -964,6 +1213,8 @@ export default function App(): ReactElement {
         e.preventDefault();
         setShowShortcuts((prev) => !prev);
       } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'b') {
+        /* 书签快捷键只在 bookmarksAndStats 开启时生效 */
+        if (!features.bookmarksAndStats) return;
         e.preventDefault();
         toggleBookmark();
       } else if (e.key === 'ArrowRight' && pdfDoc) {
@@ -987,6 +1238,8 @@ export default function App(): ReactElement {
     pdfDoc,
     searchOpen,
     showShortcuts,
+    features.fullTextSearch,
+    features.bookmarksAndStats,
     handleOpenSearch,
     handleCloseSearch,
     toggleZenMode,
@@ -1089,13 +1342,13 @@ export default function App(): ReactElement {
   );
 
   const handleCreateAreaAnnotation = useCallback(
-    async (rect: NormalizedRect, type: 'area' | 'note') => {
+    async (rect: NormalizedRect, type: 'area' | 'note', pageNumber: number = currentPage) => {
       if (!activeDoc) return;
       const now = Date.now();
       const ann: PdfAnnotation = {
         id: makeId('ann'),
         docId: activeDoc.id,
-        pageNumber: currentPage,
+        pageNumber,
         type,
         color: activeColor,
         rects: [rect],
@@ -1456,10 +1709,10 @@ export default function App(): ReactElement {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={() => setCurrentPage((p) => Math.max(1, p - 1))}
+            onClick={goPrevPage}
             disabled={currentPage <= 1}
             className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
-            title="上一页 (←)"
+            title={spreadActive ? '上一对开页 (←，步长 2)' : '上一页 (←)'}
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
@@ -1484,10 +1737,10 @@ export default function App(): ReactElement {
 
           <button
             type="button"
-            onClick={() => pdfDoc && setCurrentPage((p) => Math.min(pdfDoc.numPages, p + 1))}
+            onClick={goNextPage}
             disabled={!pdfDoc || currentPage >= pdfDoc.numPages}
             className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
-            title="下一页 (→)"
+            title={spreadActive ? '下一对开页 (→，步长 2)' : '下一页 (→)'}
           >
             <ChevronRight className="h-4 w-4" />
           </button>
@@ -1643,6 +1896,76 @@ export default function App(): ReactElement {
             </span>
           </button>
 
+          {/* 书签：当前页已打书签时图标填充琥珀色 */}
+          <button
+            type="button"
+            onClick={toggleBookmark}
+            disabled={!pdfDoc}
+            aria-pressed={currentPageBookmarked}
+            className={`rounded-lg p-1.5 disabled:opacity-35 ${
+              currentPageBookmarked
+                ? 'text-amber-400 hover:bg-slate-800'
+                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+            title={`${currentPageBookmarked ? '取消书签' : '添加书签'}（第 ${currentPage} 页 · 快捷键 B）`}
+          >
+            <Bookmark
+              className="h-4 w-4"
+              fill={currentPageBookmarked ? 'currentColor' : 'none'}
+            />
+          </button>
+
+          {/* 单页 / 双页对开（仅桌面） */}
+          {!isMobile && (
+            <button
+              type="button"
+              onClick={() =>
+                setPageLayoutMode((m) => (m === 'single-page' ? 'two-page-spread' : 'single-page'))
+              }
+              aria-pressed={pageLayoutMode === 'two-page-spread'}
+              disabled={!pdfDoc}
+              className={`inline-flex items-center gap-1 rounded-lg border px-2 py-1 text-xs disabled:opacity-35 ${
+                pageLayoutMode === 'two-page-spread'
+                  ? 'border-indigo-500/60 bg-slate-800 text-indigo-300'
+                  : 'border-slate-700/80 text-slate-200 hover:bg-slate-800'
+              }`}
+              title="单页 / 双页对开（双页模式翻页步长为 2）"
+            >
+              <Columns2 className="h-3.5 w-3.5" />
+              <span>{pageLayoutMode === 'two-page-spread' ? '双页对开' : '单页'}</span>
+            </button>
+          )}
+
+          {/* 双语朗读 */}
+          <button
+            type="button"
+            onClick={() => (showTtsBar ? handleCloseTts() : setShowTtsBar(true))}
+            aria-pressed={showTtsBar}
+            className={`rounded-lg p-1.5 ${
+              showTtsBar || ttsPlaying
+                ? 'bg-slate-800 text-emerald-300'
+                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+            title="朗读（双语 TTS）"
+          >
+            <Volume2 className="h-4 w-4" />
+          </button>
+
+          {/* 快捷键速查 */}
+          <button
+            type="button"
+            onClick={() => setShowShortcuts((v) => !v)}
+            aria-pressed={showShortcuts}
+            className={`rounded-lg p-1.5 ${
+              showShortcuts
+                ? 'bg-slate-800 text-indigo-300'
+                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+            title="键盘快捷键速查 (?)"
+          >
+            <CircleHelp className="h-4 w-4" />
+          </button>
+
           <button
             type="button"
             onClick={() => fileInputRef.current?.click()}
@@ -1716,6 +2039,12 @@ export default function App(): ReactElement {
               allParagraphs={allParagraphs}
               onExportAnkiCsv={handleExportAnkiCsv}
               onExportStudyNote={handleExportStudyNote}
+              bookmarks={bookmarks}
+              readingStats={readingStats}
+              totalPages={pdfDoc?.numPages ?? 0}
+              onToggleCurrentBookmark={toggleBookmark}
+              onRenameBookmark={handleRenameBookmark}
+              onDeleteBookmark={handleDeleteBookmark}
             />
           </aside>
         )}
@@ -1756,45 +2085,95 @@ export default function App(): ReactElement {
           )}
 
           {!loadingPdf && pdfDoc && (
-            <PdfPageCanvas
-              /* 页码或旋转变化即重挂画布，保证位图 / 文字层几何与之一致 */
-              key={`${currentPage}-${rotation}`}
-              pdfDocument={pdfDoc}
-              pageNumber={currentPage}
-              scale={isMobile ? Math.min(scale, 1.05) : scale}
-              canvasFilter={pdfCanvasFilter}
-              rotation={rotation}
-              highlightQuery={highlightQuery}
-              annotations={pageAnnotations}
-              paragraphs={pageParagraphs}
-              translations={translations}
-              selectedParagraphId={selectedParagraphId}
-              activeTool={activeTool}
-              activeColor={activeColor}
-              showInlineOverlay={
-                viewMode === 'bilingual-overlay' || settings.showInlineTranslationOverlay
+            <div
+              className={
+                spreadActive ? 'flex w-full flex-row items-start justify-center gap-3' : 'contents'
               }
-              onTextSelected={setSelection}
-              onCreateAreaAnnotation={(rect, type) => void handleCreateAreaAnnotation(rect, type)}
-              onSelectAnnotation={(ann) => {
-                setSelectedAnnotationId(ann.id);
-                setSidebarTab('annotations');
-                if (isMobile) setMobileSheet('sidebar');
-                else setSidebarOpen(true);
-              }}
-              onSelectParagraph={(p) => {
-                setSelectedParagraphId(p.id);
-                setRightTab('paragraph');
-                if (isMobile) setMobileSheet('translation');
-                else setRightPanelOpen(true);
-              }}
-              onTranslateParagraph={(p) => {
-                setRightTab('paragraph');
-                if (isMobile) setMobileSheet('translation');
-                else setRightPanelOpen(true);
-                void runParagraphTranslation(p);
-              }}
-            />
+            >
+              <PdfPageCanvas
+                /* 页码或旋转变化即重挂画布，保证位图 / 文字层几何与之一致 */
+                key={`${currentPage}-${rotation}`}
+                pdfDocument={pdfDoc}
+                pageNumber={currentPage}
+                scale={isMobile ? Math.min(scale, 1.05) : scale}
+                canvasFilter={pdfCanvasFilter}
+                rotation={rotation}
+                highlightQuery={highlightQuery}
+                annotations={pageAnnotations}
+                paragraphs={pageParagraphs}
+                translations={translations}
+                selectedParagraphId={selectedParagraphId}
+                activeTool={activeTool}
+                activeColor={activeColor}
+                showInlineOverlay={
+                  viewMode === 'bilingual-overlay' || settings.showInlineTranslationOverlay
+                }
+                onTextSelected={setSelection}
+                onCreateAreaAnnotation={(rect, type) => void handleCreateAreaAnnotation(rect, type)}
+                onSelectAnnotation={(ann) => {
+                  setSelectedAnnotationId(ann.id);
+                  setSidebarTab('annotations');
+                  if (isMobile) setMobileSheet('sidebar');
+                  else setSidebarOpen(true);
+                }}
+                onSelectParagraph={(p) => {
+                  setSelectedParagraphId(p.id);
+                  setRightTab('paragraph');
+                  if (isMobile) setMobileSheet('translation');
+                  else setRightPanelOpen(true);
+                }}
+                onTranslateParagraph={(p) => {
+                  setRightTab('paragraph');
+                  if (isMobile) setMobileSheet('translation');
+                  else setRightPanelOpen(true);
+                  void runParagraphTranslation(p);
+                }}
+              />
+
+              {/* 双页对开：右半页（currentPage + 1） */}
+              {nextSpreadPage !== null && (
+                <PdfPageCanvas
+                  key={`${nextSpreadPage}-${rotation}`}
+                  pdfDocument={pdfDoc}
+                  pageNumber={nextSpreadPage}
+                  scale={scale}
+                  canvasFilter={pdfCanvasFilter}
+                  rotation={rotation}
+                  highlightQuery={highlightQuery}
+                  annotations={nextPageAnnotations}
+                  paragraphs={nextPageParagraphs}
+                  translations={translations}
+                  selectedParagraphId={selectedParagraphId}
+                  activeTool={activeTool}
+                  activeColor={activeColor}
+                  showInlineOverlay={
+                    viewMode === 'bilingual-overlay' || settings.showInlineTranslationOverlay
+                  }
+                  onTextSelected={setSelection}
+                  onCreateAreaAnnotation={(rect, type) =>
+                    void handleCreateAreaAnnotation(rect, type, nextSpreadPage)
+                  }
+                  onSelectAnnotation={(ann) => {
+                    setSelectedAnnotationId(ann.id);
+                    setSidebarTab('annotations');
+                    if (isMobile) setMobileSheet('sidebar');
+                    else setSidebarOpen(true);
+                  }}
+                  onSelectParagraph={(p) => {
+                    setSelectedParagraphId(p.id);
+                    setRightTab('paragraph');
+                    if (isMobile) setMobileSheet('translation');
+                    else setRightPanelOpen(true);
+                  }}
+                  onTranslateParagraph={(p) => {
+                    setRightTab('paragraph');
+                    if (isMobile) setMobileSheet('translation');
+                    else setRightPanelOpen(true);
+                    void runParagraphTranslation(p);
+                  }}
+                />
+              )}
+            </div>
           )}
         </main>
 
@@ -1835,6 +2214,8 @@ export default function App(): ReactElement {
               comparisons={comparisons}
               comparingIds={comparingIds}
               onCompareParagraph={(p) => void handleCompareParagraph(p)}
+              annotations={annotations}
+              glossary={effectiveGlossary}
             />
           </aside>
         )}
@@ -1895,6 +2276,12 @@ export default function App(): ReactElement {
                     allParagraphs={allParagraphs}
                     onExportAnkiCsv={handleExportAnkiCsv}
                     onExportStudyNote={handleExportStudyNote}
+                    bookmarks={bookmarks}
+                    readingStats={readingStats}
+                    totalPages={pdfDoc?.numPages ?? 0}
+                    onToggleCurrentBookmark={toggleBookmark}
+                    onRenameBookmark={handleRenameBookmark}
+                    onDeleteBookmark={handleDeleteBookmark}
                     onClose={() => setMobileSheet('none')}
                   />
                 ) : (
@@ -1935,6 +2322,8 @@ export default function App(): ReactElement {
                     comparisons={comparisons}
                     comparingIds={comparingIds}
                     onCompareParagraph={(p) => void handleCompareParagraph(p)}
+                    annotations={annotations}
+                    glossary={effectiveGlossary}
                   />
                 )}
               </div>

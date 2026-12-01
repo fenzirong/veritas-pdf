@@ -50,6 +50,18 @@ export interface SelectionPopoverProps {
   onAnnotate: (type: AnnotationType, color: AnnotationColor, comment?: string) => void;
   onAddGlossary: (sourceTerm: string, targetTerm: string) => void;
   onClose: () => void;
+  /**
+   * Feature flag（`FeatureFlags.annotations`）：高亮 / 下划线 / 删除线 / 批注入口
+   * 与便签输入框、存为批注按钮。
+   * @default true
+   */
+  enableAnnotations?: boolean;
+  /**
+   * Feature flag（`FeatureFlags.wordTranslation`）：严谨选词翻译区块，
+   * 含短选区自动翻译副作用。
+   * @default true
+   */
+  enableWordTranslation?: boolean;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -148,10 +160,17 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
     onAnnotate,
     onAddGlossary,
     onClose,
+    enableAnnotations = true,
+    enableWordTranslation = true,
   } = props;
 
   const word = selection.text.trim();
   const isShortSelection = word.length > 0 && word.length <= AUTO_TRANSLATE_MAX_CHARS;
+
+  // 特性开关：关掉的区块整段不渲染，相关副作用也一并跳过。
+  const showAnnotations = enableAnnotations;
+  const showWordTranslation = enableWordTranslation;
+  const showActionsBar = showAnnotations || showWordTranslation;
 
   const cardRef = useRef<HTMLDivElement | null>(null);
   const requestIdRef = useRef(0);
@@ -221,6 +240,7 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
   );
 
   // 选区变化时重置状态；短选区（<= 80 字符）自动翻译，长选区等用户点按钮。
+  // 选词翻译被关掉时，不发起任何请求，也不进入 loading 态。
   useEffect(() => {
     requestIdRef.current += 1;
     setResult(null);
@@ -232,11 +252,13 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
     setSavedAsAnnotation(false);
     setIssuesOpen(false);
 
+    if (!enableWordTranslation) return;
+
     const trimmed = selection.text.trim();
     if (trimmed.length > 0 && trimmed.length <= AUTO_TRANSLATE_MAX_CHARS) {
       void translate(trimmed);
     }
-  }, [selection.text, selection.contextText, translate]);
+  }, [selection.text, selection.contextText, translate, enableWordTranslation]);
 
   /* ------------------------------- position ------------------------------- */
 
@@ -374,87 +396,101 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
       </div>
 
       {/* quick actions */}
-      <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200/80 px-3 py-2 dark:border-slate-700/70">
-        {HIGHLIGHT_COLORS.map((color) => (
-          <button
-            key={color}
-            type="button"
-            title={SWATCH_LABELS[color]}
-            aria-label={SWATCH_LABELS[color]}
-            onClick={() => {
-              setActiveColor(color);
-              handleAnnotate('highlight', color);
-            }}
-            className={[
-              'h-5 w-5 rounded-full ring-1 ring-black/10 transition dark:ring-white/20',
-              SWATCH_CLASSES[color],
-              activeColor === color ? 'ring-2 ring-slate-900 dark:ring-white' : '',
-            ].join(' ')}
-          />
-        ))}
+      {showActionsBar ? (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-slate-200/80 px-3 py-2 dark:border-slate-700/70">
+          {showAnnotations ? (
+            <>
+              {HIGHLIGHT_COLORS.map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  title={SWATCH_LABELS[color]}
+                  aria-label={SWATCH_LABELS[color]}
+                  onClick={() => {
+                    setActiveColor(color);
+                    handleAnnotate('highlight', color);
+                  }}
+                  className={[
+                    'h-5 w-5 rounded-full ring-1 ring-black/10 transition dark:ring-white/20',
+                    SWATCH_CLASSES[color],
+                    activeColor === color ? 'ring-2 ring-slate-900 dark:ring-white' : '',
+                  ].join(' ')}
+                />
+              ))}
 
-        <span className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
+              <span className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
 
-        <button
-          type="button"
-          title="下划线"
-          onClick={() => handleAnnotate('underline', activeColor)}
-          className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-        >
-          <Underline className="h-3.5 w-3.5" aria-hidden="true" />
-          下划线
-        </button>
+              <button
+                type="button"
+                title="下划线"
+                onClick={() => handleAnnotate('underline', activeColor)}
+                className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <Underline className="h-3.5 w-3.5" aria-hidden="true" />
+                下划线
+              </button>
 
-        <button
-          type="button"
-          title="删除线"
-          onClick={() => handleAnnotate('strikethrough', activeColor)}
-          className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
-        >
-          <Strikethrough className="h-3.5 w-3.5" aria-hidden="true" />
-          删除线
-        </button>
+              <button
+                type="button"
+                title="删除线"
+                onClick={() => handleAnnotate('strikethrough', activeColor)}
+                className="flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium text-slate-600 transition hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800"
+              >
+                <Strikethrough className="h-3.5 w-3.5" aria-hidden="true" />
+                删除线
+              </button>
 
-        <button
-          type="button"
-          title="添加批注"
-          onClick={() => setNoteOpen((open) => !open)}
-          className={[
-            'flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition',
-            noteOpen
-              ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
-              : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
-          ].join(' ')}
-        >
-          <StickyNote className="h-3.5 w-3.5" aria-hidden="true" />
-          批注
-        </button>
+              <button
+                type="button"
+                title="添加批注"
+                onClick={() => setNoteOpen((open) => !open)}
+                className={[
+                  'flex items-center gap-1 rounded-md px-1.5 py-1 text-[11px] font-medium transition',
+                  noteOpen
+                    ? 'bg-indigo-50 text-indigo-700 dark:bg-indigo-500/15 dark:text-indigo-300'
+                    : 'text-slate-600 hover:bg-slate-100 dark:text-slate-300 dark:hover:bg-slate-800',
+                ].join(' ')}
+              >
+                <StickyNote className="h-3.5 w-3.5" aria-hidden="true" />
+                批注
+              </button>
+            </>
+          ) : null}
 
-        <span className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
+          {showAnnotations && showWordTranslation ? (
+            <span className="mx-0.5 h-4 w-px bg-slate-200 dark:bg-slate-700" aria-hidden="true" />
+          ) : null}
 
-        <button
-          type="button"
-          title="严谨选词翻译"
-          onClick={() => {
-            void translate(word);
-          }}
-          disabled={status === 'loading' || word.length === 0}
-          className="flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
-        >
-          {status === 'loading' ? (
-            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-          ) : (
-            <Languages className="h-3.5 w-3.5" aria-hidden="true" />
-          )}
-          严谨选词翻译
-        </button>
-        {!isShortSelection ? (
-          <span className="text-[10px] text-slate-400 dark:text-slate-500">长选区需手动触发</span>
-        ) : null}
-      </div>
+          {showWordTranslation ? (
+            <>
+              <button
+                type="button"
+                title="严谨选词翻译"
+                onClick={() => {
+                  void translate(word);
+                }}
+                disabled={status === 'loading' || word.length === 0}
+                className="flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-1 text-[11px] font-semibold text-white transition hover:bg-indigo-500 disabled:cursor-not-allowed disabled:opacity-60"
+              >
+                {status === 'loading' ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                ) : (
+                  <Languages className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                严谨选词翻译
+              </button>
+              {!isShortSelection ? (
+                <span className="text-[10px] text-slate-400 dark:text-slate-500">
+                  长选区需手动触发
+                </span>
+              ) : null}
+            </>
+          ) : null}
+        </div>
+      ) : null}
 
       {/* inline note input */}
-      {noteOpen ? (
+      {showAnnotations && noteOpen ? (
         <div className="border-b border-slate-200/80 px-3 py-2 dark:border-slate-700/70">
           <textarea
             ref={noteInputRef}
@@ -493,8 +529,9 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
       ) : null}
 
       {/* translation body */}
-      <div className="px-3 py-2.5">
-        {status === 'loading' ? (
+      {showWordTranslation ? (
+        <div className="px-3 py-2.5">
+          {status === 'loading' ? (
           <div className="flex items-center gap-2 py-2 text-xs text-slate-500 dark:text-slate-400">
             <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
             正在结合上下文做严谨释义…
@@ -637,19 +674,21 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
                 {alreadyInGlossary ? '已在术语表' : '加入术语表'}
               </button>
 
-              <button
-                type="button"
-                onClick={handleSaveAnnotation}
-                disabled={savedAsAnnotation}
-                className="flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-default disabled:text-emerald-700 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:disabled:text-emerald-300"
-              >
-                {savedAsAnnotation ? (
-                  <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                ) : (
-                  <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
-                )}
-                {savedAsAnnotation ? '已存为批注' : '存为批注'}
-              </button>
+              {showAnnotations ? (
+                <button
+                  type="button"
+                  onClick={handleSaveAnnotation}
+                  disabled={savedAsAnnotation}
+                  className="flex items-center gap-1 rounded-md border border-slate-200 px-2 py-1 text-[11px] font-semibold text-slate-700 transition hover:bg-slate-50 disabled:cursor-default disabled:text-emerald-700 dark:border-slate-700 dark:text-slate-200 dark:hover:bg-slate-800 dark:disabled:text-emerald-300"
+                >
+                  {savedAsAnnotation ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <BookOpen className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {savedAsAnnotation ? '已存为批注' : '存为批注'}
+                </button>
+              ) : null}
             </div>
           </div>
         ) : null}
@@ -661,7 +700,8 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
               : '选区较长，点「严谨选词翻译」按语境做严谨释义。'}
           </p>
         ) : null}
-      </div>
+        </div>
+      ) : null}
     </>
   );
 

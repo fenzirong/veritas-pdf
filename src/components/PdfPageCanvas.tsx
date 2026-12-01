@@ -7,9 +7,11 @@
  *   10 annotation fills      highlight / underline / strikethrough (under the text glyphs)
  *   20 text layer            transparent, selectable glyph boxes produced from
  *                            `extractPageTextItems` (mouse drag on Windows, long-press on Android)
+ *   25 reading ruler          dim bands + focus band, only while `readingRulerActive`
  *   30 notes / area boxes / translated-paragraph cards
- *   40 live drag preview
- *   50 drawing surface       only mounted while `activeTool` is `area` / `note`
+ *   34 ink strokes            freehand `<svg viewBox="0 0 1 1">`, non-scaling strokes
+ *   40 live drag preview      area box / screenshot-clip selection box
+ *   50 drawing surface        only mounted while `activeTool` is `area` / `note` / `clip` / `ink`
  *
  * All geometry that crosses this component boundary is normalized top-left `[0, 1]`
  * page space, so nothing here depends on the current zoom level.
@@ -34,10 +36,13 @@ import type { PDFDocumentProxy } from 'pdfjs-dist';
 import { Highlighter, Languages, StickyNote } from 'lucide-react';
 
 import { extractPageTextItems, renderPageToCanvas } from '../services/pdfService';
+import { cropCanvasRegionToDataUrl } from '../services/inkClipService';
 import type { RawTextItem } from '../services/paragraphExtractor';
 import type {
   AnnotationColor,
   ExtractedParagraph,
+  InkPoint,
+  InkStroke,
   NormalizedRect,
   ParagraphTranslationResult,
   PdfAnnotation,
@@ -45,10 +50,28 @@ import type {
   TextSelectionInfo,
   TranslationQAReport,
 } from '../types';
+import { ReadingRulerOverlay } from './ReadingRulerOverlay';
 
 /* -------------------------------------------------------------------------- */
 /* Public contract                                                            */
 /* -------------------------------------------------------------------------- */
+
+export type PdfPageTool =
+  | 'select'
+  | 'highlight'
+  | 'underline'
+  | 'area'
+  | 'note'
+  | 'ink'
+  | 'clip';
+
+/** 一次尚未提交的手写笔迹（归一化点序列 + 画笔属性）。 */
+export interface InkStrokeDraft {
+  color: string;
+  width: number;
+  opacity: number;
+  points: InkPoint[];
+}
 
 export interface PdfPageCanvasProps {
   pdfDocument: PDFDocumentProxy;
@@ -61,7 +84,7 @@ export interface PdfPageCanvasProps {
   /** Paragraph translations keyed by `ExtractedParagraph.id`. */
   translations: Map<string, ParagraphTranslationResult>;
   selectedParagraphId: string | null;
-  activeTool: 'select' | 'highlight' | 'underline' | 'area' | 'note';
+  activeTool: PdfPageTool;
   activeColor: AnnotationColor;
   showInlineOverlay: boolean;
   onTextSelected: (selection: TextSelectionInfo | null) => void;
@@ -86,6 +109,27 @@ export interface PdfPageCanvasProps {
    * text contains it (case-insensitive) is washed with amber.
    */
   highlightQuery?: string;
+  /**
+   * Handwriting strokes belonging to this page only. Rendered as an SVG polyline
+   * layer; every point is normalized `[0..1]` page space, so zoom/rotation never
+   * invalidates the geometry.
+   */
+  inkStrokes?: InkStroke[];
+  /**
+   * Called once per committed freehand stroke on pointer-up. The parent owns
+   * persistence (`saveInkStroke`) and the `InkStroke.id` / `pageNumber` fields.
+   */
+  onAddInkStroke?: (stroke: InkStrokeDraft) => void;
+  /**
+   * Called with the normalized selection rect plus the cropped PNG data URL when
+   * a `clip` gesture completes on a rendered page.
+   */
+  onCreateImageClip?: (rect: NormalizedRect, dataUrl: string) => void;
+  /**
+   * Reading ruler: dims everything except a band that follows the pointer Y.
+   * @default false
+   */
+  readingRulerActive?: boolean;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -141,6 +185,22 @@ const MIN_DRAG_SIZE = 0.005;
 const CONTEXT_RADIUS = 180;
 /** 搜索高亮的最短查询长度：单字符会把整页洗成琥珀色 */
 const MIN_HIGHLIGHT_QUERY_LENGTH = 2;
+
+/** 手写笔迹画笔：与标注色同名，但需要真正可绘制的十六进制色值 */
+const COLOR_HEX: Record<AnnotationColor, string> = {
+  yellow: '#f59e0b',
+  green: '#10b981',
+  blue: '#0ea5e9',
+  pink: '#ec4899',
+  purple: '#8b5cf6',
+};
+
+const INK_WIDTH = 3;
+const INK_OPACITY = 0.85;
+/** 笔迹重绘时最少采样点：少于两点画不出线，pointer-up 也不提交 */
+const MIN_INK_POINTS = 2;
+/** 指针移动小于该归一化距离不追加采样点，避免一次手写塞进上千个点 */
+const INK_SAMPLE_EPSILON = 0.0015;
 
 /* -------------------------------------------------------------------------- */
 /* Eye-care filters                                                           */
@@ -234,6 +294,19 @@ function percentRect(rect: NormalizedRect): {
     width: `${Math.max(rect.width, 0) * 100}%`,
     height: `${Math.max(rect.height, 0) * 100}%`,
   };
+}
+
+/**
+ * 手写点序列 → SVG `polyline` 的 `points` 属性。
+ * 坐标保持 `[0..1]`，配合 `viewBox="0 0 1 1" + preserveAspectRatio="none"`，
+ * 单元正方形被拉伸成整个页面框，因此笔迹天然跟随缩放与旋转。
+ */
+function toPolylinePoints(points: readonly InkPoint[]): string {
+  let out = '';
+  for (const point of points) {
+    out += `${clamp01(point.x).toFixed(5)},${clamp01(point.y).toFixed(5)} `;
+  }
+  return out.trim();
 }
 
 /**
@@ -395,6 +468,10 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
     canvasFilter,
     rotation,
     highlightQuery,
+    inkStrokes,
+    onAddInkStroke,
+    onCreateImageClip,
+    readingRulerActive,
   } = props;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -405,6 +482,8 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
   const hoverFrameRef = useRef(0);
   const hasActiveSelectionRef = useRef(false);
   const dragRef = useRef<{ pointerId: number; startX: number; startY: number } | null>(null);
+  /** 手写进行中的原始点序列；ref 保证 pointer-move 高频写入不触发额外批处理 */
+  const inkRef = useRef<{ pointerId: number; points: InkPoint[] } | null>(null);
 
   const [pageSize, setPageSize] = useState<{ width: number; height: number } | null>(null);
   const [textItems, setTextItems] = useState<RawTextItem[]>([]);
@@ -412,10 +491,21 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
   const [renderError, setRenderError] = useState<string | null>(null);
   const [hoveredParagraphId, setHoveredParagraphId] = useState<string | null>(null);
   const [draftRect, setDraftRect] = useState<NormalizedRect | null>(null);
+  /** 手写中的实时预览点序列（与 `inkRef` 同步，用于渲染） */
+  const [draftStroke, setDraftStroke] = useState<InkPoint[] | null>(null);
+  /** 阅读尺高亮带中心，容器内百分比 0–100 */
+  const [rulerY, setRulerY] = useState(50);
 
-  const isDrawTool = activeTool === 'area' || activeTool === 'note';
+  const isInkTool = activeTool === 'ink';
+  const isClipTool = activeTool === 'clip';
+  const isDrawTool = activeTool === 'area' || activeTool === 'note' || isClipTool;
   const isTextTool =
     activeTool === 'select' || activeTool === 'highlight' || activeTool === 'underline';
+  /** 需要挂 50 号手势层的工具集合 */
+  const isGestureTool = isDrawTool || isInkTool;
+  const rulerActive = Boolean(readingRulerActive);
+
+  const pageInkStrokes = inkStrokes ?? [];
 
   /* --------------------------- display modifiers -------------------------- */
 
@@ -701,10 +791,27 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
     };
   }, []);
 
+  /**
+   * 阅读尺：把指针位置换算成页面内 Y 百分比 0–100。
+   * 走的是和墨迹/标注同一套旋转反解（`pointFromEvent`），因此 90°/270° 旋转页面下
+   * 高亮带依旧贴着指针所在的那一行，而不会歪成整屏横带。关闭时完全不动 state。
+   */
+  const trackRuler = useCallback(
+    (pageY: number) => {
+      if (!rulerActive) return;
+      const next = clamp01(pageY) * 100;
+      setRulerY((previous) => (Math.abs(previous - next) < 0.25 ? previous : next));
+    },
+    [rulerActive],
+  );
+
   const handlePointerMove = useCallback(
     (event: ReactPointerEvent<HTMLDivElement>) => {
-      if (isDrawTool || dragRef.current) return;
       const point = pointFromEvent(event.clientX, event.clientY);
+      if (rulerActive) {
+        if (point) trackRuler(point.y);
+      }
+      if (isGestureTool || dragRef.current || inkRef.current) return;
       if (!point || hoverFrameRef.current) return;
 
       const { x, y } = point;
@@ -714,7 +821,7 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
         setHoveredParagraphId(hit ? hit.id : null);
       });
     },
-    [isDrawTool, paragraphs, pointFromEvent],
+    [isGestureTool, paragraphs, pointFromEvent, rulerActive, trackRuler],
   );
 
   const handlePointerLeave = useCallback(() => {
@@ -790,9 +897,85 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
         endY: point.y,
       });
       if (rect.width < MIN_DRAG_SIZE || rect.height < MIN_DRAG_SIZE) return;
+
+      if (isClipTool) {
+        // 截图裁剪读的是已渲染位图的像素，rect 仍是归一化页面空间，
+        // 因此旋转 / 缩放都不需要在裁剪前做额外换算。
+        const canvas = canvasRef.current;
+        if (!canvas) return;
+        const dataUrl = cropCanvasRegionToDataUrl(canvas, rect);
+        if (!dataUrl) return;
+        onCreateImageClip?.(rect, dataUrl);
+        return;
+      }
+
       onCreateAreaAnnotation(rect, 'area');
     },
-    [onCreateAreaAnnotation, pointFromEvent],
+    [isClipTool, onCreateAreaAnnotation, onCreateImageClip, pointFromEvent],
+  );
+
+  /* -------------------------------- ink ----------------------------------- */
+
+  const appendInkPoint = useCallback((point: InkPoint) => {
+    const drawing = inkRef.current;
+    if (!drawing) return;
+    const last = drawing.points[drawing.points.length - 1];
+    if (
+      last &&
+      Math.abs(last.x - point.x) < INK_SAMPLE_EPSILON &&
+      Math.abs(last.y - point.y) < INK_SAMPLE_EPSILON
+    ) {
+      return;
+    }
+    drawing.points.push(point);
+    setDraftStroke([...drawing.points]);
+  }, []);
+
+  const handleInkStart = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!isInkTool) return;
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point) return;
+
+      event.preventDefault();
+      event.currentTarget.setPointerCapture(event.pointerId);
+      inkRef.current = { pointerId: event.pointerId, points: [point] };
+      setDraftStroke([point]);
+    },
+    [isInkTool, pointFromEvent],
+  );
+
+  const handleInkMove = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      if (!inkRef.current) return;
+      const point = pointFromEvent(event.clientX, event.clientY);
+      if (!point) return;
+      appendInkPoint(point);
+    },
+    [appendInkPoint, pointFromEvent],
+  );
+
+  const finishInk = useCallback(
+    (event: ReactPointerEvent<HTMLDivElement>) => {
+      const drawing = inkRef.current;
+      if (!drawing) return;
+
+      if (event.currentTarget.hasPointerCapture(drawing.pointerId)) {
+        event.currentTarget.releasePointerCapture(drawing.pointerId);
+      }
+
+      inkRef.current = null;
+      setDraftStroke(null);
+
+      if (drawing.points.length < MIN_INK_POINTS) return;
+      onAddInkStroke?.({
+        color: COLOR_HEX[activeColor],
+        width: INK_WIDTH,
+        opacity: INK_OPACITY,
+        points: drawing.points,
+      });
+    },
+    [activeColor, onAddInkStroke],
   );
 
   useEffect(() => {
@@ -801,6 +984,13 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
       setDraftRect(null);
     }
   }, [isDrawTool]);
+
+  useEffect(() => {
+    if (!isInkTool) {
+      inkRef.current = null;
+      setDraftStroke(null);
+    }
+  }, [isInkTool]);
 
   /* ------------------------------- rendering ------------------------------ */
 
@@ -1063,27 +1253,71 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
               />
             ) : null}
 
+            {/* 25 — reading ruler (pointer-events-none, below ink & popovers) */}
+            <ReadingRulerOverlay active={rulerActive} yPercent={rulerY} />
+
+            {/* 34 — freehand ink strokes for this page + the stroke being drawn */}
+            <div className="pointer-events-none absolute inset-0 z-[34]">
+              <svg
+                viewBox="0 0 1 1"
+                preserveAspectRatio="none"
+                className="pointer-events-none absolute inset-0 h-full w-full"
+                aria-hidden="true"
+              >
+                {pageInkStrokes.map((stroke) => (
+                  <polyline
+                    key={stroke.id}
+                    points={toPolylinePoints(stroke.points)}
+                    fill="none"
+                    stroke={stroke.color}
+                    strokeWidth={stroke.width}
+                    strokeOpacity={stroke.opacity}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ))}
+                {draftStroke && draftStroke.length >= MIN_INK_POINTS ? (
+                  <polyline
+                    points={toPolylinePoints(draftStroke)}
+                    fill="none"
+                    stroke={COLOR_HEX[activeColor]}
+                    strokeWidth={INK_WIDTH}
+                    strokeOpacity={INK_OPACITY}
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                ) : null}
+              </svg>
+            </div>
+
             {/* 40 — live drag preview */}
             {draftRect ? (
               <div
-                className="pointer-events-none absolute z-40 rounded-[3px] border-2 border-dashed border-indigo-500 bg-indigo-400/15"
+                className={[
+                  'pointer-events-none absolute z-40 rounded-[3px] border-2 border-dashed',
+                  isClipTool
+                    ? 'border-cyan-400 bg-cyan-400/10'
+                    : 'border-indigo-500 bg-indigo-400/15',
+                ].join(' ')}
                 style={percentRect(draftRect)}
               />
             ) : null}
 
             {/* 50 — drawing surface */}
-            {isDrawTool ? (
+            {isGestureTool ? (
               <div
                 ref={drawLayerRef}
                 className={[
                   'absolute inset-0 z-50',
-                  activeTool === 'area' ? 'cursor-crosshair' : 'cursor-copy',
+                  activeTool === 'area' || isInkTool ? 'cursor-crosshair' : 'cursor-copy',
                 ].join(' ')}
                 style={{ touchAction: 'none' }}
-                onPointerDown={handleDrawStart}
-                onPointerMove={handleDrawMove}
-                onPointerUp={finishDrag}
-                onPointerCancel={finishDrag}
+                onPointerDown={isInkTool ? handleInkStart : handleDrawStart}
+                onPointerMove={isInkTool ? handleInkMove : handleDrawMove}
+                onPointerUp={isInkTool ? finishInk : finishDrag}
+                onPointerCancel={isInkTool ? finishInk : finishDrag}
               />
             ) : null}
 

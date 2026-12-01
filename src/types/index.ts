@@ -272,6 +272,56 @@ export interface DualTranslationComparison {
   fluentResult: ParagraphTranslationResult;
 }
 
+export interface InkPoint {
+  /** Normalized [0, 1] page coordinates */
+  x: number;
+  y: number;
+}
+
+export interface InkStroke {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  color: string;
+  /** Stroke width as fraction of page width or px at scale 1 */
+  width: number;
+  opacity: number;
+  points: InkPoint[];
+  createdAt: number;
+}
+
+export interface PdfImageClip {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  rect: NormalizedRect;
+  dataUrl: string;
+  caption: string;
+  createdAt: number;
+}
+
+export interface FeatureFlags {
+  annotations: boolean;
+  wordTranslation: boolean;
+  paragraphTranslation: boolean;
+  fullDocTranslation: boolean;
+  dualStyleCompare: boolean;
+  translationQA: boolean;
+  glossary: boolean;
+  aiPaperAssistant: boolean;
+  mindMap: boolean;
+  citations: boolean;
+  fullTextSearch: boolean;
+  thumbnails: boolean;
+  bookmarksAndStats: boolean;
+  bilingualTts: boolean;
+  eyeCareAndRotation: boolean;
+  readingRuler: boolean;
+  pomodoroTimer: boolean;
+  inkDrawing: boolean;
+  screenshotClip: boolean;
+}
+
 export interface AppSettings {
   theme: 'dark' | 'light' | 'sepia';
   pdfCanvasFilter?: PdfCanvasFilter;
@@ -279,4 +329,5 @@ export interface AppSettings {
   defaultAnnotationColor: AnnotationColor;
   showInlineTranslationOverlay: boolean;
   translation: TranslationConfig;
+  features?: FeatureFlags;
 }
