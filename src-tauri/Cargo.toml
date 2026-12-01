@@ -1,6 +1,6 @@
 [package]
 name = "veritas-pdf"
-version = "0.1.0"
+version = "0.2.0"
 description = "VeritasPDF — rigorous academic PDF reader with Zotero-style annotations and glossary-locked translation"
 authors = ["VeritasPDF Contributors"]
 edition = "2021"
