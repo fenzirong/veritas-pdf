@@ -180,7 +180,7 @@ export interface TextSelectionInfo {
   anchorY: number;
 }
 
-export type SidebarTab = 'library' | 'thumbnails' | 'outline' | 'bookmarks' | 'annotations' | 'glossary';
+export type SidebarTab = 'library' | 'thumbnails' | 'outline' | 'bookmarks' | 'annotations' | 'glossary' | 'vocab';
 export type RightPanelTab = 'paragraph' | 'fulldoc' | 'assistant' | 'mindmap' | 'citations' | 'qa';
 export type ReaderViewMode = 'single' | 'bilingual-side' | 'bilingual-overlay';
 export type PdfCanvasFilter = 'none' | 'dark-invert' | 'sepia' | 'high-contrast';
@@ -300,6 +300,62 @@ export interface PdfImageClip {
   createdAt: number;
 }
 
+export type SyncProtocol = 'webdav' | 'ftp';
+
+export interface SyncConfig {
+  enabled: boolean;
+  protocol: SyncProtocol;
+  /** WebDAV URL (e.g. https://dav.jianguoyun.com/dav/) or FTP host (e.g. 192.168.1.10) */
+  endpoint: string;
+  /** FTP port (default 21); ignored for WebDAV */
+  port: number;
+  username: string;
+  password: string;
+  /** Remote directory path (e.g. /veritas-pdf) */
+  remotePath: string;
+  /** Whether to also sync PDF binary files or metadata/annotations/glossary only */
+  syncPdfFiles: boolean;
+  autoSyncOnStart: boolean;
+  lastSyncedAt: number | null;
+}
+
+export interface RemoteFileEntry {
+  name: string;
+  path: string;
+  size?: number;
+  isDir: boolean;
+  modifiedAt?: string;
+}
+
+export interface VeritasSyncBundle {
+  schemaVersion: 1;
+  exportedAt: number;
+  deviceName: string;
+  annotations: PdfAnnotation[];
+  glossary: GlossaryEntry[];
+  bookmarks: PdfBookmark[];
+  readingStats: ReadingStats[];
+  inkStrokes: InkStroke[];
+  imageClips: PdfImageClip[];
+  vocabCards: VocabCard[];
+}
+
+export type VocabMastery = 'new' | 'learning' | 'mastered';
+
+export interface VocabCard {
+  id: string;
+  docId: string | null;
+  word: string;
+  phonetic?: string;
+  meaning: string;
+  contextSentence: string;
+  pageNumber?: number;
+  mastery: VocabMastery;
+  reviewCount: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
 export interface FeatureFlags {
   annotations: boolean;
   wordTranslation: boolean;
@@ -320,6 +376,9 @@ export interface FeatureFlags {
   pomodoroTimer: boolean;
   inkDrawing: boolean;
   screenshotClip: boolean;
+  cloudSync: boolean;
+  vocabularyBook: boolean;
+  autoScroll: boolean;
 }
 
 export interface AppSettings {
@@ -330,4 +389,5 @@ export interface AppSettings {
   showInlineTranslationOverlay: boolean;
   translation: TranslationConfig;
   features?: FeatureFlags;
+  sync?: SyncConfig;
 }

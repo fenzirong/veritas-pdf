@@ -49,6 +49,17 @@ export interface SelectionPopoverProps {
   isMobile: boolean;
   onAnnotate: (type: AnnotationType, color: AnnotationColor, comment?: string) => void;
   onAddGlossary: (sourceTerm: string, targetTerm: string) => void;
+  /**
+   * 收集「加入生词本」意图。缺省时不渲染该按钮——生词卡落库由上层负责，
+   * 本组件只把严谨释义整理成一张待入库的卡片草稿。
+   */
+  onAddVocab?: (card: {
+    word: string;
+    phonetic?: string;
+    meaning: string;
+    contextSentence: string;
+    pageNumber: number;
+  }) => void;
   onClose: () => void;
   /**
    * Feature flag（`FeatureFlags.annotations`）：高亮 / 下划线 / 删除线 / 批注入口
@@ -159,6 +170,7 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
     isMobile,
     onAnnotate,
     onAddGlossary,
+    onAddVocab,
     onClose,
     enableAnnotations = true,
     enableWordTranslation = true,
@@ -180,6 +192,7 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
     cache?: TranslationCachePort;
   }>({ config, glossary, cache });
   const noteInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const vocabTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const [status, setStatus] = useState<TranslateStatus>('idle');
   const [result, setResult] = useState<WordTranslationResult | null>(null);
@@ -188,6 +201,7 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
   const [noteOpen, setNoteOpen] = useState(false);
   const [noteText, setNoteText] = useState('');
   const [glossaryAdded, setGlossaryAdded] = useState(false);
+  const [vocabAdded, setVocabAdded] = useState(false);
   const [savedAsAnnotation, setSavedAsAnnotation] = useState(false);
   const [issuesOpen, setIssuesOpen] = useState(false);
   const [position, setPosition] = useState<{ left: number; top: number; ready: boolean }>({
@@ -243,12 +257,17 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
   // 选词翻译被关掉时，不发起任何请求，也不进入 loading 态。
   useEffect(() => {
     requestIdRef.current += 1;
+    if (vocabTimerRef.current !== null) {
+      clearTimeout(vocabTimerRef.current);
+      vocabTimerRef.current = null;
+    }
     setResult(null);
     setStatus('idle');
     setErrorMessage('');
     setNoteOpen(false);
     setNoteText('');
     setGlossaryAdded(false);
+    setVocabAdded(false);
     setSavedAsAnnotation(false);
     setIssuesOpen(false);
 
@@ -299,7 +318,7 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
       observer?.disconnect();
       window.removeEventListener('resize', measure);
     };
-  }, [isMobile, selection.anchorX, selection.anchorY, status, noteOpen, issuesOpen, glossaryAdded]);
+  }, [isMobile, selection.anchorX, selection.anchorY, status, noteOpen, issuesOpen, glossaryAdded, vocabAdded]);
 
   /* -------------------------------- actions ------------------------------- */
 
@@ -335,6 +354,34 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
     onAddGlossary(result.word, target);
     setGlossaryAdded(true);
   }, [onAddGlossary, result]);
+
+  // 「已加入生词本」只作一次性确认：约 2 秒后自动回到可再次添加的状态。
+  const handleAddVocab = useCallback(() => {
+    if (!result || !onAddVocab) return;
+    onAddVocab({
+      word: result.word,
+      phonetic: result.phonetic,
+      meaning: result.contextualMeaning,
+      contextSentence: result.contextSentence,
+      pageNumber: selection.pageNumber,
+    });
+    setVocabAdded(true);
+    if (vocabTimerRef.current !== null) clearTimeout(vocabTimerRef.current);
+    vocabTimerRef.current = setTimeout(() => {
+      vocabTimerRef.current = null;
+      setVocabAdded(false);
+    }, 2000);
+  }, [onAddVocab, result, selection.pageNumber]);
+
+  useEffect(
+    () => () => {
+      if (vocabTimerRef.current !== null) {
+        clearTimeout(vocabTimerRef.current);
+        vocabTimerRef.current = null;
+      }
+    },
+    [],
+  );
 
   const handleSaveAnnotation = useCallback(() => {
     if (!result) return;
@@ -674,6 +721,28 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
                 {alreadyInGlossary ? '已在术语表' : '加入术语表'}
               </button>
 
+              {onAddVocab ? (
+                <button
+                  type="button"
+                  onClick={handleAddVocab}
+                  disabled={vocabAdded}
+                  aria-label="加入生词本"
+                  className={[
+                    'flex items-center gap-1 rounded-md border px-2 py-1 text-[11px] font-semibold transition',
+                    vocabAdded
+                      ? 'cursor-default border-emerald-500/30 bg-emerald-500/12 text-emerald-700 dark:text-emerald-300'
+                      : 'border-indigo-200 text-indigo-700 hover:bg-indigo-50 dark:border-indigo-500/40 dark:text-indigo-300 dark:hover:bg-indigo-500/10',
+                  ].join(' ')}
+                >
+                  {vocabAdded ? (
+                    <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {vocabAdded ? '已加入生词本' : '加入生词本'}
+                </button>
+              ) : null}
+
               {showAnnotations ? (
                 <button
                   type="button"
@@ -703,9 +772,7 @@ export function SelectionPopover(props: SelectionPopoverProps): ReactElement {
         </div>
       ) : null}
     </>
-  );
-
-  /* -------------------------------- shells -------------------------------- */
+  );  /* -------------------------------- shells -------------------------------- */
 
   if (isMobile) {
     return (

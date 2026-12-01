@@ -6,7 +6,9 @@ import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
+  ChevronsDown,
   CircleHelp,
+  Cloud,
   Columns2,
   Contrast,
   FileUp,
@@ -18,7 +20,9 @@ import {
   Menu,
   MousePointer2,
   PanelRight,
+  Pause,
   PenTool,
+  RefreshCw,
   RotateCw,
   ScanLine,
   Scissors,
@@ -59,9 +63,13 @@ import type {
   RightPanelTab,
   SearchMatch,
   SidebarTab,
+  SyncConfig,
   TextSelectionInfo,
   TranslationConfig,
   TtsMode,
+  VeritasSyncBundle,
+  VocabCard,
+  VocabMastery,
 } from './types';
 import { extractOutline, extractPageTextItems, loadPdfDocument } from './services/pdfService';
 import { reconstructParagraphs } from './services/paragraphExtractor';
@@ -128,6 +136,22 @@ import {
   isMobileViewport,
   type PlatformInfoSnapshot,
 } from './services/platformBridge';
+import {
+  DEFAULT_SYNC_CONFIG,
+  downloadPdfFromRemote,
+  mergeSyncBundles,
+  pullSyncBundle,
+  pushSyncBundle,
+  twoWaySync,
+} from './services/cloudSyncService';
+import {
+  deleteVocabCard,
+  exportVocabToAnkiCsv,
+  listVocabCards,
+  replaceAllVocabCards,
+  saveVocabCard,
+  updateVocabMastery,
+} from './services/vocabService';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
 import type { InkStrokeDraft, PdfPageTool } from './components/PdfPageCanvas';
 import { SearchBar } from './components/SearchBar';
@@ -185,6 +209,7 @@ const SIDEBAR_TAB_FEATURE: Record<SidebarTab, keyof FeatureFlags | null> = {
   bookmarks: 'bookmarksAndStats',
   annotations: 'annotations',
   glossary: 'glossary',
+  vocab: 'vocabularyBook',
 };
 
 /** 右侧面板 Tab 与开关的一一对应（顺序即回退时的优先级）。 */
@@ -220,6 +245,23 @@ const TOOL_FEATURE: Record<ReaderTool, keyof FeatureFlags | null> = {
 /** 手写笔迹默认画笔属性（与标注色同名，画布侧负责映射成可绘制色值）。 */
 const INK_DEFAULT_WIDTH = 2;
 const INK_DEFAULT_OPACITY = 1;
+
+/** 画布工具条：顺序即渲染顺序，`TOOL_FEATURE` 决定各自的可见性。 */
+interface ToolButtonMeta {
+  tool: ReaderTool;
+  Icon: typeof MousePointer2;
+  label: string;
+}
+
+const TOOL_BUTTONS: readonly ToolButtonMeta[] = [
+  { tool: 'select', Icon: MousePointer2, label: '选择文本 / 选词翻译' },
+  { tool: 'highlight', Icon: Highlighter, label: '高亮' },
+  { tool: 'underline', Icon: Underline, label: '下划线' },
+  { tool: 'area', Icon: SquareDashed, label: '区域框选标注' },
+  { tool: 'note', Icon: StickyNote, label: '便签批注' },
+  { tool: 'ink', Icon: PenTool, label: '手写墨迹（钢笔）' },
+  { tool: 'clip', Icon: Scissors, label: '区域截图摘录公式/图表' },
+];
 
 /** A4 纵向宽度（pt）——「适应宽度」按它把可用像素换算成缩放比。 */
 const PAGE_WIDTH_PT = 612;
@@ -273,6 +315,95 @@ function makeId(prefix: string): string {
   return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`;
 }
 
+/* -------------------------------------------------------------------------- */
+/* 自动滚屏                                                                    */
+/* -------------------------------------------------------------------------- */
+
+/** 三档滚屏速度：1x / 2x / 3x。 */
+type AutoScrollSpeed = 1 | 2 | 3;
+
+/** 各档位对应的每秒滚动像素（约 22 / 42 / 72 px/s），换算成 px/ms 后按帧累加。 */
+const AUTO_SCROLL_PX_PER_SEC: Record<AutoScrollSpeed, number> = {
+  1: 22,
+  2: 42,
+  3: 72,
+};
+
+/** 点击速度胶囊时的循环顺序。 */
+const AUTO_SCROLL_SPEED_CYCLE: readonly AutoScrollSpeed[] = [1, 2, 3];
+
+/** 单帧最多累计的时长：标签页休眠回来时不会一次性跳跃几屏。 */
+const AUTO_SCROLL_MAX_FRAME_MS = 64;
+
+/* -------------------------------------------------------------------------- */
+/* 同步包 / 备份解析                                                            */
+/* -------------------------------------------------------------------------- */
+
+/** 统一把未知异常转成人类可读文案，避免 `String(undefined)` 之类的噪声。 */
+function describeError(error: unknown): string {
+  if (error instanceof Error && error.message) return error.message;
+  if (typeof error === 'string' && error.trim().length > 0) return error;
+  return '未知错误';
+}
+
+/** `YYYYMMDD`（本地时区），用于备份 / 导出文件名。 */
+function formatBackupStamp(date: Date): string {
+  const year = date.getFullYear();
+  const month = String(date.getMonth() + 1).padStart(2, '0');
+  const day = String(date.getDate()).padStart(2, '0');
+  return `${year}${month}${day}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+/** 宽松取数组：非数组一律当空集合，避免脏数据炸掉整次导入。 */
+function asArray<T>(value: unknown): T[] {
+  return Array.isArray(value) ? (value as T[]) : [];
+}
+
+function asNumber(value: unknown, fallback: number): number {
+  return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+}
+
+const BUNDLE_ARRAY_KEYS = [
+  'annotations',
+  'glossary',
+  'bookmarks',
+  'readingStats',
+  'inkStrokes',
+  'imageClips',
+  'vocabCards',
+] as const;
+
+/**
+ * 把导入的 JSON 收敛成同步包。
+ *
+ * 只做结构层面的校验（schemaVersion 或任一数据数组存在），具体字段的合法性交给
+ * 下游各存储服务自身的规范化逻辑——它们已经处理了缺字段 / 越界值。
+ */
+function parseSyncBundle(raw: unknown): VeritasSyncBundle | null {
+  if (!isRecord(raw)) return null;
+
+  const looksLikeBundle =
+    raw['schemaVersion'] === 1 || BUNDLE_ARRAY_KEYS.some((key) => Array.isArray(raw[key]));
+  if (!looksLikeBundle) return null;
+
+  return {
+    schemaVersion: 1,
+    exportedAt: asNumber(raw['exportedAt'], Date.now()),
+    deviceName: typeof raw['deviceName'] === 'string' ? raw['deviceName'] : 'imported-backup',
+    annotations: asArray<PdfAnnotation>(raw['annotations']),
+    glossary: asArray<GlossaryEntry>(raw['glossary']),
+    bookmarks: asArray<PdfBookmark>(raw['bookmarks']),
+    readingStats: asArray<ReadingStats>(raw['readingStats']),
+    inkStrokes: asArray<InkStroke>(raw['inkStrokes']),
+    imageClips: asArray<PdfImageClip>(raw['imageClips']),
+    vocabCards: asArray<VocabCard>(raw['vocabCards']),
+  };
+}
+
 export default function App(): ReactElement {
   /* Settings & platform */
   const [settings, setSettings] = useState<AppSettings>(() => loadSettings());
@@ -285,6 +416,18 @@ export default function App(): ReactElement {
    * 之后所有工具栏、面板、快捷键都只看这一个 `features`。
    */
   const features = useMemo(() => resolveFeatureFlags(settings.features), [settings.features]);
+
+  /**
+   * 云同步配置：设置里没写入的字段一律用服务端默认值补齐，
+   * 这样旧版本持久化数据（无 `sync` 字段）也能直接进同步流程。
+   */
+  const syncConfig = useMemo<SyncConfig>(
+    () => ({ ...DEFAULT_SYNC_CONFIG, ...(settings.sync ?? {}) }),
+    [settings.sync],
+  );
+
+  /** 端点是否已配置：决定工具栏按钮是「直接同步」还是「先打开设置」。 */
+  const syncEndpointReady = syncConfig.endpoint.trim().length > 0;
 
   /* Layout state */
   const [sidebarOpen, setSidebarOpen] = useState(true);
@@ -329,6 +472,17 @@ export default function App(): ReactElement {
   const [inkStrokes, setInkStrokes] = useState<InkStroke[]>([]);
   const [imageClips, setImageClips] = useState<PdfImageClip[]>([]);
   const [readingRulerActive, setReadingRulerActive] = useState(false);
+
+  /* 生词本（`features.vocabularyBook`） */
+  const [vocabCards, setVocabCards] = useState<VocabCard[]>([]);
+
+  /* 云同步（`features.cloudSync`） */
+  const [isSyncing, setIsSyncing] = useState(false);
+  const [syncMessage, setSyncMessage] = useState<string | null>(null);
+
+  /* 自动滚屏（`features.autoScroll`） */
+  const [autoScrollActive, setAutoScrollActive] = useState(false);
+  const [autoScrollSpeed, setAutoScrollSpeed] = useState<AutoScrollSpeed>(1);
 
   /* ---------------------------------------------------------------------- */
   /* 功能开关派生视图 & 关闭后的自动回退                                        */
@@ -383,6 +537,41 @@ export default function App(): ReactElement {
     if (!isToolEnabled(activeTool)) setActiveTool('select');
   }, [activeTool, isToolEnabled]);
 
+  /* 生词本：开关打开时从本地存储水合；关掉时清空内存副本（存储本身不动）。 */
+  useEffect(() => {
+    setVocabCards(features.vocabularyBook ? listVocabCards() : []);
+  }, [features.vocabularyBook]);
+
+  /* 自动滚屏：功能被关掉时立刻停住，避免开关关掉后画布还在偷偷滚。 */
+  useEffect(() => {
+    if (!features.autoScroll) setAutoScrollActive(false);
+  }, [features.autoScroll]);
+
+  /** 打开侧栏并切到指定页（桌面推侧栏，移动端拉开抽屉）。 */
+  const openSidebarOn = useCallback(
+    (tab: SidebarTab) => {
+      setSidebarTab(isSidebarTabEnabled(tab) ? tab : 'library');
+      if (isMobile) setMobileSheet('sidebar');
+      else setSidebarOpen(true);
+    },
+    [isMobile, isSidebarTabEnabled],
+  );
+
+  /**
+   * 打开右侧翻译面板并切到指定页。
+   * 目标页被开关关掉时落到第一个可用页；一页都没有就保持面板关闭。
+   */
+  const openRightPanelOn = useCallback(
+    (tab: RightPanelTab) => {
+      const target = features[RIGHT_TAB_FEATURE[tab]] ? tab : enabledRightTabs[0];
+      if (!target) return;
+      setRightTab(target);
+      if (isMobile) setMobileSheet('translation');
+      else setRightPanelOpen(true);
+    },
+    [features, enabledRightTabs, isMobile],
+  );
+
   /* Translations */
   const [translations, setTranslations] = useState<Map<string, ParagraphTranslationResult>>(
     () => new Map(),
@@ -430,9 +619,17 @@ export default function App(): ReactElement {
   const fullDocRef = useRef<FullDocTranslator | null>(null);
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
   const canvasHostRef = useRef<HTMLElement | null>(null);
+  /** `<main>` 滚动容器：自动滚屏按帧改写它的 `scrollTop`。 */
+  const readerScrollRef = useRef<HTMLElement | null>(null);
   const lastSearchSignatureRef = useRef('');
   /** 朗读引擎：整页共用一个受控实例，按需惰性构造。 */
   const ttsRef = useRef<TtsController | null>(null);
+
+  /** `<main>` 同时被两处引用：适应宽度量宽度、自动滚屏控制滚动。 */
+  const attachReaderScroll = useCallback((node: HTMLElement | null) => {
+    canvasHostRef.current = node;
+    readerScrollRef.current = node;
+  }, []);
 
   const showToast = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -850,6 +1047,324 @@ export default function App(): ReactElement {
     showToast('已载入内置学术示例论文（支持批注与三级严谨翻译）');
   }, [openPdfFromMetaAndBytes, showToast]);
 
+  /* ---------------------------------------------------------------------- */
+  /* 云同步（WebDAV / FTP + 本地全量备份）                                     */
+  /* ---------------------------------------------------------------------- */
+
+  /** 本机标识：写进同步包，便于两端看清数据来源。 */
+  const syncDeviceName = useMemo<string>(() => {
+    if (platform) return `VeritasPDF · ${platform.runtime === 'tauri' ? 'Tauri' : 'Web'} · ${platform.os}`;
+    return isMobile ? 'VeritasPDF · Mobile' : 'VeritasPDF · Desktop';
+  }, [isMobile, platform]);
+
+  /**
+   * 汇总本地全部可同步数据为一个同步包。
+   *
+   * 批注 / 书签 / 阅读统计 / 墨迹 / 截图都是**文档级**存储，所以按书库里的每份文档
+   * 逐项取；术语表与生词本是全局的，直接整体取。空统计（零秒、零页）不入包，
+   * 避免每次同步都带上一堆占位记录。
+   */
+  const buildLocalSyncBundle = useCallback(async (): Promise<VeritasSyncBundle> => {
+    const docs = await listDocuments();
+    const perDoc = await Promise.all(
+      docs.map(async (doc) => ({
+        annotations: await listAnnotations(doc.id),
+        bookmarks: listBookmarks(doc.id),
+        stats: loadReadingStats(doc.id),
+        inkStrokes: listInkStrokes(doc.id),
+        imageClips: listImageClips(doc.id),
+      })),
+    );
+
+    return {
+      schemaVersion: 1,
+      exportedAt: Date.now(),
+      deviceName: syncDeviceName,
+      annotations: perDoc.flatMap((entry) => entry.annotations),
+      glossary: await listGlossary(),
+      bookmarks: perDoc.flatMap((entry) => entry.bookmarks),
+      readingStats: perDoc
+        .map((entry) => entry.stats)
+        .filter(
+          (stats) =>
+            stats.docId.length > 0 && (stats.totalSeconds > 0 || stats.visitedPages.length > 0),
+        ),
+      inkStrokes: perDoc.flatMap((entry) => entry.inkStrokes),
+      imageClips: perDoc.flatMap((entry) => entry.imageClips),
+      vocabCards: listVocabCards(),
+    };
+  }, [syncDeviceName]);
+
+  /**
+   * 把（已合并的）同步包写回本地各存储，并刷新 React 状态。
+   *
+   * 落库策略按存储能力分三种：
+   *   1. 可 upsert 的（批注 / 术语 / 墨迹 / 截图 / 生词）→ 逐条写入；
+   *   2. 书签只有「按页切换」入口 → 先判重（同 id 或同页）再补缺，不覆盖本地标签；
+   *   3. 阅读统计没有覆盖写入口 → 用「补差额时长 + 补齐缺失已读页」逼近合并结果。
+   */
+  const applySyncBundle = useCallback(
+    async (bundle: VeritasSyncBundle): Promise<void> => {
+      for (const annotation of bundle.annotations) await saveAnnotation(annotation);
+      for (const entry of bundle.glossary) await saveGlossaryEntry(entry);
+      for (const stroke of bundle.inkStrokes) saveInkStroke(stroke);
+      for (const clip of bundle.imageClips) saveImageClip(clip);
+      replaceAllVocabCards(bundle.vocabCards);
+
+      for (const bookmark of bundle.bookmarks) {
+        const existing = listBookmarks(bookmark.docId);
+        const known = existing.some(
+          (item) => item.id === bookmark.id || item.pageNumber === bookmark.pageNumber,
+        );
+        if (!known) togglePageBookmark(bookmark.docId, bookmark.pageNumber, bookmark.label);
+      }
+
+      for (const stats of bundle.readingStats) {
+        const local = loadReadingStats(stats.docId);
+        for (const page of stats.visitedPages) {
+          if (!local.visitedPages.includes(page)) recordReadingTick(stats.docId, page, 0);
+        }
+        const delta = Math.round(stats.totalSeconds - local.totalSeconds);
+        if (delta > 0) {
+          const anchor = stats.visitedPages[stats.visitedPages.length - 1] ?? 1;
+          recordReadingTick(stats.docId, anchor, delta);
+        }
+      }
+
+      /* 状态回灌：书库、术语、生词，以及当前文档的全部文档级数据 */
+      setDocuments(await listDocuments());
+      setVocabCards(listVocabCards());
+      await refreshGlossary(activeDocId);
+
+      if (activeDocId) {
+        setAnnotations(await listAnnotations(activeDocId));
+        setBookmarks(listBookmarks(activeDocId));
+        setReadingStats(loadReadingStats(activeDocId));
+        setInkStrokes(listInkStrokes(activeDocId));
+        setImageClips(listImageClips(activeDocId));
+      }
+    },
+    [activeDocId, refreshGlossary],
+  );
+
+  /**
+   * 同步动作的统一外壳：未配置端点先引导到设置页，其余交给 `task` 返回结果文案。
+   * 所有异常都转成中文提示，绝不让失败静默。
+   */
+  const runSyncAction = useCallback(
+    async (label: string, task: () => Promise<string>): Promise<void> => {
+      if (!syncEndpointReady) {
+        const message = '请先在设置 → 云同步里填写 WebDAV 端点或 FTP 主机。';
+        setSyncMessage(message);
+        showToast(message);
+        setShowSettings(true);
+        return;
+      }
+
+      setIsSyncing(true);
+      setSyncMessage(`${label}中…`);
+      try {
+        const summary = await task();
+        setSyncMessage(summary);
+        showToast(summary);
+      } catch (error) {
+        const message = `${label}失败：${describeError(error)}`;
+        setSyncMessage(message);
+        showToast(message);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [showToast, syncEndpointReady],
+  );
+
+  /** 双向同步：拉取 → 无冲突合并 → 回写远端 → 应用合并结果到本地。 */
+  const handleTwoWaySync = useCallback(async () => {
+    await runSyncAction('双向同步', async () => {
+      const local = await buildLocalSyncBundle();
+      const result = await twoWaySync(syncConfig, local);
+      await applySyncBundle(result.merged);
+      return result.summary;
+    });
+  }, [applySyncBundle, buildLocalSyncBundle, runSyncAction, syncConfig]);
+
+  /** 单向上传：只把本地现状推上去，不合并远端。 */
+  const handlePushSync = useCallback(async () => {
+    await runSyncAction('上传同步包', async () => {
+      const local = await buildLocalSyncBundle();
+      const result = await pushSyncBundle(syncConfig, local);
+      if (!result.ok) throw new Error(result.message);
+      return result.message || '已上传本地数据到远端。';
+    });
+  }, [buildLocalSyncBundle, runSyncAction, syncConfig]);
+
+  /** 单向拉取：只把远端合并进本地，不回写远端。 */
+  const handlePullSync = useCallback(async () => {
+    await runSyncAction('拉取同步包', async () => {
+      const local = await buildLocalSyncBundle();
+      const remote = await pullSyncBundle(syncConfig);
+      if (!remote) return '远端暂无同步包，本地数据保持不变。';
+
+      const merged = mergeSyncBundles(local, remote);
+      await applySyncBundle(merged);
+      return `已合并远端数据（批注 ${merged.annotations.length}、术语 ${merged.glossary.length}、生词 ${merged.vocabCards.length}）。`;
+    });
+  }, [applySyncBundle, buildLocalSyncBundle, runSyncAction, syncConfig]);
+
+  /** 下载远端某个 PDF → 进书库 → 立刻打开。 */
+  const handleDownloadRemotePdf = useCallback(
+    async (fileName: string) => {
+      await runSyncAction('下载云端 PDF', async () => {
+        const bytes = await downloadPdfFromRemote(syncConfig, fileName);
+        if (bytes.byteLength === 0) throw new Error('远端返回的 PDF 内容为空。');
+
+        const meta: PdfDocumentMeta = {
+          id: makeId('doc'),
+          title: fileName.replace(/\.pdf$/i, ''),
+          fileName,
+          fileSize: bytes.byteLength,
+          pageCount: 1,
+          lastPage: 1,
+          addedAt: Date.now(),
+          lastOpenedAt: Date.now(),
+        };
+
+        await saveDocument(meta, bytes);
+        setDocuments(await listDocuments());
+        await openPdfFromMetaAndBytes(meta, bytes);
+        setShowSettings(false);
+        return `已下载并打开：${fileName}`;
+      });
+    },
+    [openPdfFromMetaAndBytes, runSyncAction, syncConfig],
+  );
+
+  /** 本地全量备份：与同步包同构，文件名带当天日期。 */
+  const handleExportFullBackup = useCallback(async () => {
+    try {
+      const bundle = await buildLocalSyncBundle();
+      const stamp = formatBackupStamp(new Date());
+      downloadTextFile(
+        `veritas-backup-${stamp}.json`,
+        JSON.stringify(bundle, null, 2),
+        'application/json;charset=utf-8',
+      );
+      const message = `已导出全量备份（批注 ${bundle.annotations.length}、术语 ${bundle.glossary.length}、生词 ${bundle.vocabCards.length}）。`;
+      setSyncMessage(message);
+      showToast(message);
+    } catch (error) {
+      const message = `导出备份失败：${describeError(error)}`;
+      setSyncMessage(message);
+      showToast(message);
+    }
+  }, [buildLocalSyncBundle, showToast]);
+
+  /** 导入全量备份：解析 → 与本地无冲突合并 → 应用。 */
+  const handleImportFullBackup = useCallback(
+    async (json: string) => {
+      setIsSyncing(true);
+      setSyncMessage('正在导入备份…');
+      try {
+        const parsed: unknown = JSON.parse(json);
+        const imported = parseSyncBundle(parsed);
+        if (!imported) throw new Error('备份文件格式不正确：缺少 schemaVersion 或数据数组。');
+
+        const local = await buildLocalSyncBundle();
+        const merged = mergeSyncBundles(local, imported);
+        await applySyncBundle(merged);
+
+        const message = `已导入备份并合并（批注 ${merged.annotations.length}、术语 ${merged.glossary.length}、生词 ${merged.vocabCards.length}）。`;
+        setSyncMessage(message);
+        showToast(message);
+      } catch (error) {
+        const message = `导入备份失败：${describeError(error)}`;
+        setSyncMessage(message);
+        showToast(message);
+      } finally {
+        setIsSyncing(false);
+      }
+    },
+    [applySyncBundle, buildLocalSyncBundle, showToast],
+  );
+
+  /** 工具栏「云同步」：端点已配置就双向同步，否则直接把人带到设置页。 */
+  const handleToolbarCloudSync = useCallback(() => {
+    if (!syncEndpointReady) {
+      setShowSettings(true);
+      showToast('请先在设置 → 云同步里配置 WebDAV / FTP 端点');
+      return;
+    }
+    void handleTwoWaySync();
+  }, [handleTwoWaySync, showToast, syncEndpointReady]);
+
+  /* ---------------------------------------------------------------------- */
+  /* 生词本                                                                    */
+  /* ---------------------------------------------------------------------- */
+
+  /** 选词浮层的「收藏」：把严谨释义连同原文语境一起存成生词卡。 */
+  const handleAddVocabFromPopover = useCallback(
+    (draft: {
+      word: string;
+      phonetic?: string;
+      meaning: string;
+      contextSentence: string;
+      pageNumber: number;
+    }) => {
+      if (!features.vocabularyBook) {
+        showToast('生词本功能已关闭，请在设置中开启');
+        return;
+      }
+
+      const now = Date.now();
+      const card: VocabCard = {
+        id: makeId('vocab'),
+        docId: activeDocId,
+        word: draft.word.trim(),
+        meaning: draft.meaning.trim(),
+        contextSentence: draft.contextSentence.trim(),
+        mastery: 'new',
+        reviewCount: 0,
+        createdAt: now,
+        updatedAt: now,
+      };
+      if (draft.phonetic && draft.phonetic.trim().length > 0) card.phonetic = draft.phonetic.trim();
+      if (Number.isFinite(draft.pageNumber) && draft.pageNumber >= 1) {
+        card.pageNumber = Math.trunc(draft.pageNumber);
+      }
+
+      setVocabCards(saveVocabCard(card));
+      showToast(`已加入生词本：${card.word}`);
+    },
+    [activeDocId, features.vocabularyBook, showToast],
+  );
+
+  const handleUpdateVocabMastery = useCallback((cardId: string, mastery: VocabMastery) => {
+    setVocabCards(updateVocabMastery(cardId, mastery));
+  }, []);
+
+  const handleDeleteVocabCard = useCallback(
+    (cardId: string) => {
+      setVocabCards(deleteVocabCard(cardId));
+      showToast('已从生词本删除');
+    },
+    [showToast],
+  );
+
+  /** 导出全部生词为 Anki 可直接导入的 CSV（UTF-8 BOM，中文不乱码）。 */
+  const handleExportVocabAnkiCsv = useCallback(() => {
+    const cards = listVocabCards();
+    if (cards.length === 0) {
+      showToast('生词本还是空的：选中单词点「收藏」即可入库');
+      return;
+    }
+    downloadTextFile(
+      `veritas-vocab-${formatBackupStamp(new Date())}.csv`,
+      exportVocabToAnkiCsv(cards),
+      'text/csv;charset=utf-8',
+    );
+    showToast(`已导出 ${cards.length} 张生词卡（Anki CSV · UTF-8 BOM）`);
+  }, [showToast]);
+
   /* Bootstrap library on mount */
   useEffect(() => {
     let cancelled = false;
@@ -1181,6 +1696,56 @@ export default function App(): ReactElement {
     const text = (active?.matchText ?? searchQuery).trim();
     return text.length > 0 ? text : undefined;
   }, [searchOpen, searchMatches, activeMatchIndex, searchQuery]);
+
+  /* ---------------------------------------------------------------------- */
+  /* 自动滚屏：requestAnimationFrame 匀速推进 <main> 的 scrollTop              */
+  /* ---------------------------------------------------------------------- */
+
+  useEffect(() => {
+    if (!features.autoScroll || !autoScrollActive) return;
+
+    const host = readerScrollRef.current;
+    if (!host) return;
+
+    const pxPerMs = AUTO_SCROLL_PX_PER_SEC[autoScrollSpeed] / 1000;
+    let frame = 0;
+    let lastTime = performance.now();
+    /** 亚像素余量：按帧累加，攒满 1px 才真正写进 scrollTop，避免取整丢速度。 */
+    let carried = 0;
+
+    const step = (now: number) => {
+      const element = readerScrollRef.current;
+      if (!element) return;
+
+      const elapsed = Math.min(AUTO_SCROLL_MAX_FRAME_MS, Math.max(0, now - lastTime));
+      lastTime = now;
+      carried += pxPerMs * elapsed;
+
+      const maxScrollTop = Math.max(0, element.scrollHeight - element.clientHeight);
+      if (maxScrollTop <= 0) {
+        frame = requestAnimationFrame(step);
+        return;
+      }
+
+      /* 到底：自动暂停，把控制权还给人 */
+      if (element.scrollTop >= maxScrollTop - 1) {
+        element.scrollTop = maxScrollTop;
+        setAutoScrollActive(false);
+        return;
+      }
+
+      const whole = Math.floor(carried);
+      if (whole > 0) {
+        carried -= whole;
+        element.scrollTop = Math.min(maxScrollTop, element.scrollTop + whole);
+      }
+
+      frame = requestAnimationFrame(step);
+    };
+
+    frame = requestAnimationFrame(step);
+    return () => cancelAnimationFrame(frame);
+  }, [features.autoScroll, autoScrollActive, autoScrollSpeed]);
 
   /* Desktop keyboard shortcuts */
   useEffect(() => {
@@ -1791,30 +2356,34 @@ export default function App(): ReactElement {
 
         {/* Right: Pro reading tools, annotation tools, open, settings */}
         <div className="flex items-center gap-1">
-          <button
-            type="button"
-            onClick={handleOpenSearch}
-            className={`rounded-lg p-1.5 ${
-              searchOpen ? 'bg-slate-800 text-indigo-300' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-            title="全文搜索 (Ctrl+F)"
-          >
-            <Search className="h-4 w-4" />
-          </button>
+          {features.fullTextSearch && (
+            <button
+              type="button"
+              onClick={handleOpenSearch}
+              className={`rounded-lg p-1.5 ${
+                searchOpen ? 'bg-slate-800 text-indigo-300' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title="全文搜索 (Ctrl+F)"
+            >
+              <Search className="h-4 w-4" />
+            </button>
+          )}
 
-          <button
-            type="button"
-            onClick={handleCyclePdfCanvasFilter}
-            aria-pressed={pdfCanvasFilter !== 'none'}
-            className={`hidden rounded-lg p-1.5 sm:inline-flex ${
-              pdfCanvasFilter !== 'none'
-                ? 'bg-slate-800 text-emerald-300'
-                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-            title={`画布护眼滤镜：${PDF_FILTER_LABEL[pdfCanvasFilter]}（点击循环 原色 → 夜间反色 → 羊皮纸）`}
-          >
-            <Contrast className="h-4 w-4" />
-          </button>
+          {features.eyeCareAndRotation && (
+            <button
+              type="button"
+              onClick={handleCyclePdfCanvasFilter}
+              aria-pressed={pdfCanvasFilter !== 'none'}
+              className={`hidden rounded-lg p-1.5 sm:inline-flex ${
+                pdfCanvasFilter !== 'none'
+                  ? 'bg-slate-800 text-emerald-300'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title={`画布护眼滤镜：${PDF_FILTER_LABEL[pdfCanvasFilter]}（点击循环 原色 → 夜间反色 → 羊皮纸）`}
+            >
+              <Contrast className="h-4 w-4" />
+            </button>
+          )}
 
           <button
             type="button"
@@ -1828,20 +2397,27 @@ export default function App(): ReactElement {
             <Focus className="h-4 w-4" />
           </button>
 
+          {/* 番茄钟：专注 / 休息计时胶囊 */}
+          {features.pomodoroTimer && (
+            <PomodoroWidget
+              onPhaseComplete={(phase, count) =>
+                showToast(
+                  phase === 'focus'
+                    ? `第 ${count} 个番茄完成，休息 5 分钟吧`
+                    : '休息结束，回到论文继续啃',
+                )
+              }
+            />
+          )}
+
+          {/* 画布工具：选择恒在，标注 / 手写 / 截图按开关出现 */}
           <div className="hidden items-center rounded-lg border border-slate-800 bg-slate-950/60 p-0.5 lg:flex">
-            {(
-              [
-                ['select', MousePointer2, '选择文本 / 选词翻译'],
-                ['highlight', Highlighter, '高亮'],
-                ['underline', Underline, '下划线'],
-                ['area', SquareDashed, '区域框选标注'],
-                ['note', StickyNote, '便签批注'],
-              ] as const
-            ).map(([tool, Icon, label]) => (
+            {TOOL_BUTTONS.filter(({ tool }) => isToolEnabled(tool)).map(({ tool, Icon, label }) => (
               <button
                 key={tool}
                 type="button"
                 onClick={() => setActiveTool(tool)}
+                aria-pressed={activeTool === tool}
                 className={`rounded-md p-1.5 transition ${
                   activeTool === tool
                     ? 'bg-indigo-600 text-white'
@@ -1854,19 +2430,81 @@ export default function App(): ReactElement {
             ))}
           </div>
 
-          <div className="hidden items-center gap-1 px-1 xl:flex">
-            {ANNOTATION_COLORS.map((c) => (
+          {/* 手写工具激活时的撤销 / 清页快捷键 */}
+          {features.inkDrawing && activeTool === 'ink' && (
+            <div className="flex items-center gap-0.5">
               <button
-                key={c}
                 type="button"
-                onClick={() => setActiveColor(c)}
-                className={`h-3.5 w-3.5 rounded-full transition ${COLOR_DOT[c]} ${
-                  activeColor === c ? 'ring-2 ring-white ring-offset-1 ring-offset-slate-900' : 'opacity-65 hover:opacity-100'
-                }`}
-                title={`批注颜色：${c}`}
-              />
-            ))}
-          </div>
+                onClick={handleUndoInkStroke}
+                disabled={pageInkStrokes.length === 0}
+                className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white disabled:opacity-35"
+                title={`撤销上一笔手写（第 ${currentPage} 页）`}
+              >
+                <Undo2 className="h-4 w-4" />
+              </button>
+              <button
+                type="button"
+                onClick={handleClearPageInk}
+                disabled={pageInkStrokes.length === 0}
+                className="rounded-lg p-1.5 text-slate-300 hover:bg-rose-500/15 hover:text-rose-300 disabled:opacity-35"
+                title={`清除第 ${currentPage} 页全部手写`}
+              >
+                <Trash2 className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+
+          {/* 阅读标尺：聚焦当前行的横向高亮带 */}
+          {features.readingRuler && (
+            <button
+              type="button"
+              onClick={() => setReadingRulerActive((prev) => !prev)}
+              aria-pressed={readingRulerActive}
+              className={`rounded-lg p-1.5 ${
+                readingRulerActive
+                  ? 'bg-slate-800 text-emerald-300'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title="阅读标尺：只高亮指针所在行，降低串行阅读负担"
+            >
+              <ScanLine className="h-4 w-4" />
+            </button>
+          )}
+
+          {/* 截图剪藏：框选公式 / 图表存为图片摘录 */}
+          {features.screenshotClip && (
+            <button
+              type="button"
+              onClick={() => setActiveTool((prev) => (prev === 'clip' ? 'select' : 'clip'))}
+              aria-pressed={activeTool === 'clip'}
+              className={`rounded-lg p-1.5 ${
+                activeTool === 'clip'
+                  ? 'bg-indigo-600 text-white'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title="区域截图摘录公式/图表"
+            >
+              <Scissors className="h-4 w-4" />
+            </button>
+          )}
+
+          {features.annotations && (
+            <div className="hidden items-center gap-1 px-1 xl:flex">
+              {ANNOTATION_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  onClick={() => setActiveColor(c)}
+                  className={`h-3.5 w-3.5 rounded-full transition ${COLOR_DOT[c]} ${
+                    activeColor === c
+                      ? 'ring-2 ring-white ring-offset-1 ring-offset-slate-900'
+                      : 'opacity-65 hover:opacity-100'
+                  }`}
+                  title={`批注颜色：${c}`}
+                />
+              ))}
+            </div>
+          )}
 
           <button
             type="button"
@@ -1897,26 +2535,28 @@ export default function App(): ReactElement {
           </button>
 
           {/* 书签：当前页已打书签时图标填充琥珀色 */}
-          <button
-            type="button"
-            onClick={toggleBookmark}
-            disabled={!pdfDoc}
-            aria-pressed={currentPageBookmarked}
-            className={`rounded-lg p-1.5 disabled:opacity-35 ${
-              currentPageBookmarked
-                ? 'text-amber-400 hover:bg-slate-800'
-                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-            title={`${currentPageBookmarked ? '取消书签' : '添加书签'}（第 ${currentPage} 页 · 快捷键 B）`}
-          >
-            <Bookmark
-              className="h-4 w-4"
-              fill={currentPageBookmarked ? 'currentColor' : 'none'}
-            />
-          </button>
+          {features.bookmarksAndStats && (
+            <button
+              type="button"
+              onClick={toggleBookmark}
+              disabled={!pdfDoc}
+              aria-pressed={currentPageBookmarked}
+              className={`rounded-lg p-1.5 disabled:opacity-35 ${
+                currentPageBookmarked
+                  ? 'text-amber-400 hover:bg-slate-800'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title={`${currentPageBookmarked ? '取消书签' : '添加书签'}（第 ${currentPage} 页 · 快捷键 B）`}
+            >
+              <Bookmark
+                className="h-4 w-4"
+                fill={currentPageBookmarked ? 'currentColor' : 'none'}
+              />
+            </button>
+          )}
 
-          {/* 单页 / 双页对开（仅桌面） */}
-          {!isMobile && (
+          {/* 单页 / 双页对开（仅桌面，归入护眼与旋转开关） */}
+          {!isMobile && features.eyeCareAndRotation && (
             <button
               type="button"
               onClick={() =>
@@ -1937,19 +2577,86 @@ export default function App(): ReactElement {
           )}
 
           {/* 双语朗读 */}
-          <button
-            type="button"
-            onClick={() => (showTtsBar ? handleCloseTts() : setShowTtsBar(true))}
-            aria-pressed={showTtsBar}
-            className={`rounded-lg p-1.5 ${
-              showTtsBar || ttsPlaying
-                ? 'bg-slate-800 text-emerald-300'
-                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
-            }`}
-            title="朗读（双语 TTS）"
-          >
-            <Volume2 className="h-4 w-4" />
-          </button>
+          {features.bilingualTts && (
+            <button
+              type="button"
+              onClick={() => (showTtsBar ? handleCloseTts() : setShowTtsBar(true))}
+              aria-pressed={showTtsBar}
+              className={`rounded-lg p-1.5 ${
+                showTtsBar || ttsPlaying
+                  ? 'bg-slate-800 text-emerald-300'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title="朗读（双语 TTS）"
+            >
+              <Volume2 className="h-4 w-4" />
+            </button>
+          )}
+
+          {/* 自动滚屏：匀速推进画布滚动，速度三档可切 */}
+          {features.autoScroll && (
+            <div className="flex items-center gap-0.5">
+              <button
+                type="button"
+                onClick={() => setAutoScrollActive((active) => !active)}
+                aria-pressed={autoScrollActive}
+                disabled={!pdfDoc}
+                className={`rounded-lg p-1.5 disabled:opacity-35 ${
+                  autoScrollActive
+                    ? 'bg-slate-800 text-emerald-300'
+                    : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+                }`}
+                title={`自动滚屏：${autoScrollActive ? '暂停' : '开始'}（当前 ${AUTO_SCROLL_PX_PER_SEC[autoScrollSpeed]} px/秒，到底自动暂停）`}
+              >
+                {autoScrollActive ? (
+                  <Pause className="h-4 w-4" />
+                ) : (
+                  <ChevronsDown className="h-4 w-4" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() =>
+                  setAutoScrollSpeed((speed) => {
+                    const index = AUTO_SCROLL_SPEED_CYCLE.indexOf(speed);
+                    return (
+                      AUTO_SCROLL_SPEED_CYCLE[(index + 1) % AUTO_SCROLL_SPEED_CYCLE.length] ?? 1
+                    );
+                  })
+                }
+                className="rounded-md px-1.5 py-0.5 text-[10px] font-semibold tabular-nums text-slate-300 hover:bg-slate-800 hover:text-white"
+                title="切换滚屏速度：1x ≈ 22 / 2x ≈ 42 / 3x ≈ 72 px/秒"
+              >
+                {autoScrollSpeed}x
+              </button>
+            </div>
+          )}
+
+          {/* 云同步：端点已配置直接双向同步，否则引导到设置页 */}
+          {features.cloudSync && (
+            <button
+              type="button"
+              onClick={handleToolbarCloudSync}
+              disabled={isSyncing}
+              aria-busy={isSyncing}
+              className={`rounded-lg p-1.5 disabled:opacity-45 ${
+                isSyncing
+                  ? 'bg-slate-800 text-indigo-300'
+                  : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+              }`}
+              title={
+                syncEndpointReady
+                  ? `云同步：拉取 → 合并 → 回写（${syncConfig.protocol.toUpperCase()}）`
+                  : '云同步：先在设置里配置 WebDAV / FTP 端点'
+              }
+            >
+              {isSyncing ? (
+                <RefreshCw className="h-4 w-4 animate-spin" />
+              ) : (
+                <Cloud className="h-4 w-4" />
+              )}
+            </button>
+          )}
 
           {/* 快捷键速查 */}
           <button
@@ -1985,7 +2692,7 @@ export default function App(): ReactElement {
             <Settings className="h-4 w-4" />
           </button>
 
-          {!isMobile && (
+          {!isMobile && rightPanelAvailable && (
             <button
               type="button"
               onClick={() => setRightPanelOpen((v) => !v)}
@@ -2045,13 +2752,21 @@ export default function App(): ReactElement {
               onToggleCurrentBookmark={toggleBookmark}
               onRenameBookmark={handleRenameBookmark}
               onDeleteBookmark={handleDeleteBookmark}
+              features={features}
+              imageClips={imageClips}
+              onUpdateClipCaption={handleUpdateClipCaption}
+              onDeleteClip={handleDeleteClip}
+              vocabCards={vocabCards}
+              onUpdateVocabMastery={handleUpdateVocabMastery}
+              onDeleteVocabCard={handleDeleteVocabCard}
+              onExportVocabAnkiCsv={handleExportVocabAnkiCsv}
             />
           </aside>
         )}
 
         {/* Center PDF Reader Canvas */}
         <main
-          ref={canvasHostRef}
+          ref={attachReaderScroll}
           className="relative flex min-w-0 flex-1 flex-col items-center overflow-auto px-3 py-5"
         >
           {loadingPdf && (
@@ -2282,6 +2997,10 @@ export default function App(): ReactElement {
                     onToggleCurrentBookmark={toggleBookmark}
                     onRenameBookmark={handleRenameBookmark}
                     onDeleteBookmark={handleDeleteBookmark}
+                    vocabCards={vocabCards}
+                    onUpdateVocabMastery={handleUpdateVocabMastery}
+                    onDeleteVocabCard={handleDeleteVocabCard}
+                    onExportVocabAnkiCsv={handleExportVocabAnkiCsv}
                     onClose={() => setMobileSheet('none')}
                   />
                 ) : (
@@ -2405,6 +3124,7 @@ export default function App(): ReactElement {
           isMobile={isMobile}
           onAnnotate={(type, color, comment) => void handleCreateSelectionAnnotation(type, color, comment)}
           onAddGlossary={(src, tgt) => void handleAddGlossaryFromPopover(src, tgt)}
+          onAddVocab={features.vocabularyBook ? handleAddVocabFromPopover : undefined}
           onClose={() => setSelection(null)}
         />
       )}
@@ -2416,6 +3136,14 @@ export default function App(): ReactElement {
           onChange={handleSettingsChange}
           onClose={() => setShowSettings(false)}
           onClearCache={handleClearCache}
+          isSyncing={isSyncing}
+          syncMessage={syncMessage}
+          onTwoWaySync={handleTwoWaySync}
+          onPushSync={handlePushSync}
+          onPullSync={handlePullSync}
+          onDownloadRemotePdf={handleDownloadRemotePdf}
+          onExportFullBackup={() => void handleExportFullBackup()}
+          onImportFullBackup={(json) => void handleImportFullBackup(json)}
         />
       )}
 

@@ -10,6 +10,11 @@
 //! annotation geometry, glossary masking and QA scoring live in the frontend,
 //! so both platforms share one implementation of the product logic.
 
+// Sync transport (WebDAV over rustls + hand-rolled RFC-959 FTP) lives in its
+// own module so its `#[tauri::command]` wrappers never redefine a macro that
+// already exists at the crate root (that is the E0255 trap documented below).
+mod sync;
+
 use std::collections::HashMap;
 use std::time::Duration;
 
@@ -234,7 +239,9 @@ pub fn run() {
     tauri::Builder::default()
         .invoke_handler(tauri::generate_handler![
             proxy_translate_request,
-            get_platform_info
+            get_platform_info,
+            sync::webdav_request,
+            sync::ftp_sync_action
         ])
         .run(tauri::generate_context!())
         .expect("error while running VeritasPDF / VeritasPDF 启动失败");

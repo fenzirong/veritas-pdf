@@ -9,8 +9,9 @@
  *   annotations → colour + tag filtered, searchable annotation list with inline comments,
  *                 plus the <ImageClipsSection /> gallery when `screenshotClip` is enabled
  *   glossary    → embeds <GlossaryPanel />
+ *   vocab       → embeds <VocabPanel /> (生词本列表 + 闪卡抽背)
  *
- * `library` and `outline` are always present; the other four are gated by
+ * `library` and `outline` are always present; the other five are gated by
  * `FeatureFlags` so a stripped-down preset (see `services/featureFlags.ts`) can
  * hide whole panels without touching <App />.
  *
@@ -30,6 +31,7 @@ import {
   FileDown,
   FilePlus2,
   FileText,
+  GraduationCap,
   Highlighter,
   LayoutGrid,
   Languages,
@@ -57,12 +59,15 @@ import type {
   PdfImageClip,
   ReadingStats,
   SidebarTab,
+  VocabCard,
+  VocabMastery,
 } from '../types';
 import { estimateRemainingMinutes, formatReadingDuration } from '../services/bookmarkStatsService';
 import { resolveFeatureFlags } from '../services/featureFlags';
 import { GlossaryPanel } from './GlossaryPanel';
 import { ImageClipsSection } from './ImageClipsSection';
 import { ThumbnailsPanel } from './ThumbnailsPanel';
+import { VocabPanel } from './VocabPanel';
 
 export interface SidebarPanelProps {
   tab: SidebarTab;
@@ -138,6 +143,16 @@ export interface SidebarPanelProps {
   onUpdateClipCaption?: (clipId: string, caption: string) => void;
   /** 删除某条摘录。 */
   onDeleteClip?: (clipId: string) => void;
+
+  /* ---- 生词本（可选：`vocabularyBook` 开启时出现该 Tab） ---- */
+  /** 当前文档的生词卡片，通常是 `listVocabCards(docId)` 的结果。 */
+  vocabCards?: VocabCard[];
+  /** 循环切换某张卡片的掌握度。 */
+  onUpdateVocabMastery?: (cardId: string, mastery: VocabMastery) => void;
+  /** 删除某张生词卡片。 */
+  onDeleteVocabCard?: (cardId: string) => void;
+  /** 导出全部生词为 Anki 可导入的 CSV；文件生成与下载由上层负责。 */
+  onExportVocabAnkiCsv?: () => void;
 }
 
 const TABS: ReadonlyArray<{ id: SidebarTab; label: string; Icon: typeof ListTree }> = [
@@ -147,6 +162,7 @@ const TABS: ReadonlyArray<{ id: SidebarTab; label: string; Icon: typeof ListTree
   { id: 'bookmarks', label: '书签', Icon: Bookmark },
   { id: 'annotations', label: '批注', Icon: Highlighter },
   { id: 'glossary', label: '术语表', Icon: Languages },
+  { id: 'vocab', label: '生词本', Icon: GraduationCap },
 ];
 
 const COLOR_SWATCH: Record<AnnotationColor, string> = {
@@ -170,12 +186,15 @@ const COLOR_ORDER: readonly AnnotationColor[] = ['yellow', 'green', 'blue', 'pin
 /** 书签列表的稳定空值（未传 `bookmarks` 时复用同一引用，避免 useMemo 每帧失效） */
 const EMPTY_BOOKMARKS: PdfBookmark[] = [];
 
+/** 生词卡片同理：未传 `vocabCards` 时给一个稳定空数组，避免每次渲染新建。 */
+const EMPTY_VOCAB_CARDS: VocabCard[] = [];
+
 /** 可选回调的稳定空实现：截图剪藏的回调未注入时不做事，也不新建函数引用。 */
 const noop = (): void => {};
 
 /**
  * Tab → 功能开关映射。
- * `library` / `outline` 是阅读器骨架，恒可见；其余四个由 `FeatureFlags` 决定。
+ * `library` / `outline` 是阅读器骨架，恒可见；其余五个由 `FeatureFlags` 决定。
  * 返回值 `null` 表示「恒可见」。
  */
 function tabFlagFor(tab: SidebarTab): keyof FeatureFlags | null {
@@ -186,6 +205,8 @@ function tabFlagFor(tab: SidebarTab): keyof FeatureFlags | null {
       return 'bookmarksAndStats';
     case 'glossary':
       return 'glossary';
+    case 'vocab':
+      return 'vocabularyBook';
     default:
       return null;
   }
@@ -1365,12 +1386,18 @@ export function SidebarPanel({
   imageClips,
   onUpdateClipCaption,
   onDeleteClip,
+  vocabCards,
+  onUpdateVocabMastery,
+  onDeleteVocabCard,
+  onExportVocabAnkiCsv,
 }: SidebarPanelProps) {
   /** 缩略图徽章需要稳定引用：未传时给一个空集合，避免每帧新建触发重渲染 */
   const emptyTranslatedPages = useMemo(() => new Set<number>(), []);
   const thumbnailTranslatedPages = translatedPages ?? emptyTranslatedPages;
   /** 书签同理：稳定空数组，书签页的排序 useMemo 才不会每帧失效 */
   const stableBookmarks = bookmarks ?? EMPTY_BOOKMARKS;
+  /** 生词本同理：稳定空数组，`VocabPanel` 的筛选 / 计数 useMemo 才不会每帧失效 */
+  const stableVocabCards = vocabCards ?? EMPTY_VOCAB_CARDS;
 
   /** 合并后的功能开关：未注入 / 缺字段一律回落到默认满配。 */
   const flags = useMemo(() => resolveFeatureFlags(features), [features]);
@@ -1382,6 +1409,7 @@ export function SidebarPanel({
    *   bookmarks                → flags.bookmarksAndStats
    *   annotations              → flags.annotations || flags.screenshotClip
    *   glossary                 → flags.glossary
+   *   vocab                    → flags.vocabularyBook
    */
   const visibleTabs = useMemo(
     () =>
@@ -1526,6 +1554,19 @@ export function SidebarPanel({
               onDeleteEntry={onDeleteGlossaryEntry}
               allParagraphs={allParagraphs}
               onExportAnkiCsv={onExportAnkiCsv}
+            />
+          </div>
+        ) : null}
+
+        {/* 生词本：`VocabPanel` 自带满高布局与内部滚动，这里不再包滚动容器 */}
+        {tab === 'vocab' && isTabVisible('vocab') ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <VocabPanel
+              cards={stableVocabCards}
+              onUpdateMastery={onUpdateVocabMastery ?? noop}
+              onDeleteCard={onDeleteVocabCard ?? noop}
+              onJumpToPage={onJumpToPage}
+              onExportAnkiCsv={onExportVocabAnkiCsv ?? noop}
             />
           </div>
         ) : null}

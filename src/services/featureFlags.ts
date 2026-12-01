@@ -33,7 +33,7 @@ export interface FeaturePreset {
 /* Defaults                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/** Full-featured default: every one of the 19 flags is on. */
+/** Full-featured default: every one of the 22 flags is on. */
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   annotations: true,
   wordTranslation: true,
@@ -54,6 +54,9 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   pomodoroTimer: true,
   inkDrawing: true,
   screenshotClip: true,
+  cloudSync: true,
+  vocabularyBook: true,
+  autoScroll: true,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -175,6 +178,24 @@ export const FEATURE_CATALOG: readonly FeatureMeta[] = [
     label: '截图剪藏',
     description: '框选页面区域生成图片并附说明，沉淀为图文笔记。',
   },
+  {
+    key: 'vocabularyBook',
+    category: 'study',
+    label: '生词本',
+    description: '把查过的词收入生词本，按掌握程度复习并统计复习次数。',
+  },
+  {
+    key: 'cloudSync',
+    category: 'study',
+    label: '云同步',
+    description: 'WebDAV 或 FTP 双向同步批注、术语表、生词本与手写墨迹，按 id 无冲突合并。',
+  },
+  {
+    key: 'autoScroll',
+    category: 'reading',
+    label: '自动滚动',
+    description: '按可调速度匀速滚动页面，解放双手连续精读长文。',
+  },
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -196,7 +217,8 @@ export const FEATURE_PRESETS: Record<'minimal' | 'academic' | 'all', FeaturePres
   },
   academic: {
     label: '学术精读',
-    description: '学术阅读 + 严谨翻译：标注、单词/段落/全文翻译、质检、术语表、引文与截图剪藏。',
+    description:
+      '学术阅读 + 严谨翻译：标注、单词/段落/全文翻译、质检、术语表、引文、截图剪藏，以及生词本、云同步与自动滚动。',
     flags: withFlags([
       'annotations',
       'wordTranslation',
@@ -210,11 +232,14 @@ export const FEATURE_PRESETS: Record<'minimal' | 'academic' | 'all', FeaturePres
       'bookmarksAndStats',
       'eyeCareAndRotation',
       'screenshotClip',
+      'vocabularyBook',
+      'cloudSync',
+      'autoScroll',
     ]),
   },
   all: {
     label: '全部功能',
-    description: '19 项功能全部开启，包含 AI 助手、思维导图、双语朗读、标尺与番茄钟。',
+    description: '22 项功能全部开启，包含 AI 助手、思维导图、双语朗读、标尺、番茄钟与云同步。',
     flags: withFlags(Object.keys(DEFAULT_FEATURE_FLAGS) as (keyof FeatureFlags)[]),
   },
 };

@@ -74,12 +74,30 @@ beforeEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('featureFlags', () => {
-  it('exposes all 19 flags in DEFAULT_FEATURE_FLAGS, all enabled', () => {
-    expect(FLAG_KEYS).toHaveLength(19);
+  it('exposes all 22 flags in DEFAULT_FEATURE_FLAGS, all enabled', () => {
+    expect(FLAG_KEYS).toHaveLength(22);
     for (const key of FLAG_KEYS) {
       expect(DEFAULT_FEATURE_FLAGS[key]).toBe(true);
     }
-    expect(countEnabledFeatures(DEFAULT_FEATURE_FLAGS)).toBe(19);
+    expect(countEnabledFeatures(DEFAULT_FEATURE_FLAGS)).toBe(22);
+  });
+
+  it('registers the cloud sync / vocabulary book / auto scroll trio', () => {
+    for (const key of ['cloudSync', 'vocabularyBook', 'autoScroll'] as (keyof FeatureFlags)[]) {
+      expect(FLAG_KEYS).toContain(key);
+      expect(DEFAULT_FEATURE_FLAGS[key]).toBe(true);
+      expect(FEATURE_CATALOG.filter((meta) => meta.key === key)).toHaveLength(1);
+
+      const [meta] = FEATURE_CATALOG.filter((entry) => entry.key === key);
+      expect(meta.label.trim().length).toBeGreaterThan(0);
+      expect(meta.description.trim().length).toBeGreaterThan(0);
+
+      // The settings modal renders flags per category, so the trio must land in
+      // an existing bucket instead of a new (unrendered) one.
+      expect(['reading', 'translation', 'ai-knowledge', 'study']).toContain(meta.category);
+
+      expect(FEATURE_PRESETS.all.flags[key]).toBe(true);
+    }
   });
 
   it('covers every DEFAULT_FEATURE_FLAGS key in FEATURE_CATALOG exactly once', () => {
@@ -89,7 +107,7 @@ describe('featureFlags', () => {
       expect(catalogKeys).toContain(key);
     }
     expect(new Set(catalogKeys).size).toBe(catalogKeys.length);
-    expect(catalogKeys).toHaveLength(19);
+    expect(catalogKeys).toHaveLength(22);
   });
 
   it('gives every catalog entry a non-empty Chinese label and description', () => {
@@ -110,7 +128,7 @@ describe('featureFlags', () => {
 
     expect(minimal).toBeLessThan(academic);
     expect(academic).toBeLessThan(all);
-    expect(all).toBe(19);
+    expect(all).toBe(22);
   });
 
   it('keeps the minimal preset to the four distraction-free flags', () => {
@@ -136,6 +154,9 @@ describe('featureFlags', () => {
       'pomodoroTimer',
       'inkDrawing',
       'screenshotClip',
+      'cloudSync',
+      'vocabularyBook',
+      'autoScroll',
     ] as (keyof FeatureFlags)[]) {
       expect(FEATURE_PRESETS.minimal.flags[heavy]).toBe(false);
     }
@@ -155,6 +176,9 @@ describe('featureFlags', () => {
       'bookmarksAndStats',
       'eyeCareAndRotation',
       'screenshotClip',
+      'vocabularyBook',
+      'cloudSync',
+      'autoScroll',
     ] as (keyof FeatureFlags)[]) {
       expect(FEATURE_PRESETS.academic.flags[key]).toBe(true);
     }
@@ -162,13 +186,15 @@ describe('featureFlags', () => {
     expect(FEATURE_PRESETS.academic.flags.aiPaperAssistant).toBe(false);
     expect(FEATURE_PRESETS.academic.flags.mindMap).toBe(false);
     expect(FEATURE_PRESETS.academic.flags.pomodoroTimer).toBe(false);
+    expect(FEATURE_PRESETS.academic.flags.inkDrawing).toBe(false);
+    expect(FEATURE_PRESETS.academic.flags.dualStyleCompare).toBe(false);
   });
 
   it('describes every preset with a label and description', () => {
     for (const key of ['minimal', 'academic', 'all'] as const) {
       expect(FEATURE_PRESETS[key].label.trim().length).toBeGreaterThan(0);
       expect(FEATURE_PRESETS[key].description.trim().length).toBeGreaterThan(0);
-      expect(Object.keys(FEATURE_PRESETS[key].flags)).toHaveLength(19);
+      expect(Object.keys(FEATURE_PRESETS[key].flags)).toHaveLength(22);
     }
   });
 
@@ -185,7 +211,7 @@ describe('featureFlags', () => {
     expect(resolved.inkDrawing).toBe(false);
     expect(resolved.annotations).toBe(true);
     expect(resolved.screenshotClip).toBe(true);
-    expect(countEnabledFeatures(resolved)).toBe(17);
+    expect(countEnabledFeatures(resolved)).toBe(20);
 
     // The defaults object itself must stay untouched.
     expect(DEFAULT_FEATURE_FLAGS.mindMap).toBe(true);

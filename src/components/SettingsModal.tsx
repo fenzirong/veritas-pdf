@@ -1,12 +1,14 @@
 /**
  * VeritasPDF — 设置弹层
  *
- * 职责（三个顶层 Tab）：
+ * 职责（四个顶层 Tab）：
  *   1. 功能模块开关 — 19 个功能模块的逐个开关 + 三档一键预设（极简 / 科研 / 全能），
  *      数据全部来自 `services/featureFlags`，预设点一下就整包下发到 `settings.features`；
  *   2. 翻译引擎与严谨性 — 一键通道预设（离线演示 / DeepSeek / OpenAI / Gemini / Ollama / DeepL）、
  *      provider + Base URL + Key + Model 三件套、严格 QA 自动重试、邻段语境、并发度、原生代理；
- *   3. 阅读外观与缓存 — 主题、PDF 画布护眼滤镜、默认缩放、默认批注色、内联译文覆盖层、清空缓存。
+ *   3. 阅读外观与缓存 — 主题、PDF 画布护眼滤镜、默认缩放、默认批注色、内联译文覆盖层、清空缓存；
+ *   4. 云同步 WebDAV/FTP — 内嵌 <SyncSettingsSection />：端点 / 账号 / 预设、连接测试、
+ *      双向与单向同步、云端 PDF 下载、本地整库备份导出与还原。
  *
  * 完全受控：所有改动都通过 `onChange(next)` 交回 <App />，由上层统一持久化。
  * 响应式：桌面为居中对话框，移动端为满高底部抽屉（`sm` 断点切换）。
@@ -19,6 +21,7 @@ import {
   BookOpen,
   BrainCircuit,
   Check,
+  Cloud,
   Contrast,
   Crown,
   Eye,
@@ -38,6 +41,7 @@ import {
   X,
   Zap,
 } from 'lucide-react';
+import { DEFAULT_SYNC_CONFIG } from '../services/cloudSyncService';
 import {
   FEATURE_CATALOG,
   FEATURE_PRESETS,
@@ -45,6 +49,7 @@ import {
   resolveFeatureFlags,
 } from '../services/featureFlags';
 import type { FeatureCategory } from '../services/featureFlags';
+import { SyncSettingsSection } from './SyncSettingsSection';
 import type {
   AnnotationColor,
   AppSettings,
@@ -65,6 +70,24 @@ export interface SettingsModalProps {
   onClose: () => void;
   /** 清空 translationCache 存储；由上层调用 storageService 实现。 */
   onClearCache: () => Promise<void> | void;
+
+  /* ---- 云同步（可选：全部缺省时「云同步」标签页仍可浏览配置，动作按钮不做事） ---- */
+  /** 双向 / 单向同步进行中；缺省 `false`。 */
+  isSyncing?: boolean;
+  /** 上一次同步的结果文案（成功或失败均可）；缺省 `null`。 */
+  syncMessage?: string | null;
+  /** 立即双向同步：拉取 → 无冲突合并 → 回写。 */
+  onTwoWaySync?: () => Promise<void> | void;
+  /** 仅把本地变更上传到远端。 */
+  onPushSync?: () => Promise<void> | void;
+  /** 仅从远端拉取并合并到本地。 */
+  onPullSync?: () => Promise<void> | void;
+  /** 下载云端某个 PDF 到本地书库；缺省时云端文件列表只展示不下发。 */
+  onDownloadRemotePdf?: (fileName: string) => Promise<void> | void;
+  /** 把整库导出为一个 `.json` 备份文件。 */
+  onExportFullBackup?: () => void;
+  /** 从 `.json` 备份内容还原整库。 */
+  onImportFullBackup?: (json: string) => void;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -168,7 +191,7 @@ const DOMAIN_OPTIONS: ReadonlyArray<{ value: TranslationDomain; label: string }>
 /* 常量 — 功能模块开关                                                          */
 /* -------------------------------------------------------------------------- */
 
-type SettingsTab = 'features' | 'translation' | 'appearance';
+type SettingsTab = 'features' | 'translation' | 'appearance' | 'sync';
 
 interface SettingsTabMeta {
   id: SettingsTab;
@@ -180,6 +203,7 @@ const SETTINGS_TABS: ReadonlyArray<SettingsTabMeta> = [
   { id: 'features', label: '功能模块开关', Icon: Blocks },
   { id: 'translation', label: '翻译引擎与严谨性', Icon: SlidersHorizontal },
   { id: 'appearance', label: '阅读外观与缓存', Icon: Palette },
+  { id: 'sync', label: '云同步 WebDAV/FTP', Icon: Cloud },
 ];
 
 interface FeatureCategoryMeta {
@@ -416,11 +440,22 @@ function CountBadge({ enabled, total, title }: { enabled: number; total: number;
 /* 主组件                                                                       */
 /* -------------------------------------------------------------------------- */
 
+/** 云同步回调的稳定空实现：上层未接管同步时按钮可点但不做事，也不会新建函数引用。 */
+const noopSyncAction = (): void => {};
+
 export function SettingsModal({
   settings,
   onChange,
   onClose,
   onClearCache,
+  isSyncing = false,
+  syncMessage = null,
+  onTwoWaySync,
+  onPushSync,
+  onPullSync,
+  onDownloadRemotePdf,
+  onExportFullBackup,
+  onImportFullBackup,
 }: SettingsModalProps): ReactElement {
   const [tab, setTab] = useState<SettingsTab>('features');
   const [keyVisible, setKeyVisible] = useState(false);
@@ -429,6 +464,8 @@ export function SettingsModal({
 
   const translation = settings.translation;
   const pdfCanvasFilter: PdfCanvasFilter = settings.pdfCanvasFilter ?? 'none';
+  /** 云同步配置可缺省：缺省时回落到服务层默认值（坚果云 WebDAV 端点）。 */
+  const syncConfig = settings.sync ?? DEFAULT_SYNC_CONFIG;
   /** `settings.features` 是可选字段：统一经 resolve 补全成完整 19 项。 */
   const features = resolveFeatureFlags(settings.features);
   const enabledFeatureCount = countEnabledFeatures(features);
@@ -496,7 +533,7 @@ export function SettingsModal({
               设置
             </h2>
             <p className="vp-text-muted text-[10.5px]">
-              功能模块开关、翻译通道与阅读外观。改动即时生效并本地保存。
+              功能模块开关、翻译通道、阅读外观与云同步。改动即时生效并本地保存。
             </p>
           </div>
           <button
@@ -998,6 +1035,31 @@ export function SettingsModal({
               </Section>
             </div>
           ) : null}
+
+          {/* ---------------------------------------------------------------- */}
+          {/* Tab 4 — 云同步 WebDAV/FTP                                        */}
+          {/* ---------------------------------------------------------------- */}
+          {tab === 'sync' ? (
+            <div
+              role="tabpanel"
+              id="vp-settings-panel-sync"
+              aria-labelledby="vp-settings-tab-sync"
+              className="flex flex-col gap-3"
+            >
+              <SyncSettingsSection
+                syncConfig={syncConfig}
+                onChange={(nextSync) => onChange({ ...settings, sync: nextSync })}
+                isSyncing={isSyncing}
+                syncMessage={syncMessage}
+                onTwoWaySync={onTwoWaySync ?? noopSyncAction}
+                onPushSync={onPushSync ?? noopSyncAction}
+                onPullSync={onPullSync ?? noopSyncAction}
+                onDownloadRemotePdf={onDownloadRemotePdf}
+                onExportFullBackup={onExportFullBackup ?? noopSyncAction}
+                onImportFullBackup={onImportFullBackup ?? noopSyncAction}
+              />
+            </div>
+          ) : null}
         </div>
 
         {/* 底部 */}
@@ -1008,9 +1070,15 @@ export function SettingsModal({
           <p className="vp-text-muted truncate text-[10.5px]">
             {tab === 'features'
               ? `已启用 ${enabledFeatureCount} / ${totalFeatureCount} 个功能模块`
-              : translation.provider === 'demo-rigorous'
-                ? '当前离线演示通道：无需网络，词库级严谨英译中。'
-                : `${translation.provider} · ${translation.model || '默认模型'}`}
+              : tab === 'sync'
+                ? syncConfig.enabled
+                  ? `云同步已启用 · ${syncConfig.protocol === 'ftp' ? 'FTP' : 'WebDAV'} · ${
+                      syncConfig.endpoint || '未填写地址'
+                    }`
+                  : '云同步已关闭：填好地址与账号后打开开关，即可测试连接与双向同步。'
+                : translation.provider === 'demo-rigorous'
+                  ? '当前离线演示通道：无需网络，词库级严谨英译中。'
+                  : `${translation.provider} · ${translation.model || '默认模型'}`}
           </p>
           <button type="button" className="vp-btn vp-btn-primary" onClick={onClose}>
             <Check size={13} aria-hidden />
