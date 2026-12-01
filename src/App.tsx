@@ -1,18 +1,23 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import type { ChangeEvent, ReactElement } from 'react';
+import type { ChangeEvent, KeyboardEvent as ReactKeyboardEvent, ReactElement } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   BookOpen,
   ChevronLeft,
   ChevronRight,
   Columns2,
+  Contrast,
   FileUp,
+  Focus,
   Highlighter,
   Languages,
   Layers,
+  Maximize2,
   Menu,
   MousePointer2,
   PanelRight,
+  RotateCw,
+  Search,
   Settings,
   SquareDashed,
   StickyNote,
@@ -24,21 +29,29 @@ import type {
   AnnotationColor,
   AnnotationType,
   AppSettings,
+  DocumentQAMessage,
+  DualTranslationComparison,
   ExtractedParagraph,
   FullDocTranslationProgress,
   GlossaryEntry,
   NormalizedRect,
   OutlineItem,
+  PaperDigest,
   ParagraphTranslationResult,
   PdfAnnotation,
+  PdfCanvasFilter,
   PdfDocumentMeta,
   ReaderViewMode,
   RightPanelTab,
+  SearchMatch,
   SidebarTab,
   TextSelectionInfo,
+  TranslationConfig,
 } from './types';
 import { extractOutline, extractPageTextItems, loadPdfDocument } from './services/pdfService';
 import { reconstructParagraphs } from './services/paragraphExtractor';
+import { searchParagraphs } from './services/searchService';
+import { exportAnkiCsv, exportStudyNoteMarkdown } from './services/studyExportService';
 import {
   clearTranslationCache,
   computeCacheKey,
@@ -76,6 +89,7 @@ import {
   type PlatformInfoSnapshot,
 } from './services/platformBridge';
 import { PdfPageCanvas } from './components/PdfPageCanvas';
+import { SearchBar } from './components/SearchBar';
 import { SelectionPopover } from './components/SelectionPopover';
 import { SidebarPanel } from './components/SidebarPanel';
 import { TranslationPanel } from './components/TranslationPanel';
@@ -111,6 +125,45 @@ const CACHE_PORT: TranslationCachePort = {
   set: setCachedTranslation,
 };
 
+/** A4 纵向宽度（pt）——「适应宽度」按它把可用像素换算成缩放比。 */
+const PAGE_WIDTH_PT = 612;
+
+/** 适应宽度的缩放区间。 */
+const FIT_WIDTH_MIN = 0.6;
+const FIT_WIDTH_MAX = 2.2;
+
+/** 工具栏护眼滤镜的循环序列（高对比度只在设置里单选）。 */
+const PDF_FILTER_CYCLE: readonly PdfCanvasFilter[] = ['none', 'dark-invert', 'sepia'];
+
+const PDF_FILTER_LABEL: Record<PdfCanvasFilter, string> = {
+  none: '原色',
+  'dark-invert': '夜间反色护眼',
+  sepia: '羊皮纸护眼',
+  'high-contrast': '高对比度',
+};
+
+/** 旋转循环：0 → 90 → 180 → 270 → 0 */
+const ROTATION_CYCLE: readonly number[] = [0, 90, 180, 270];
+
+/** 全文检索输入防抖，避免逐字符重建整篇索引。 */
+const SEARCH_DEBOUNCE_MS = 220;
+
+/** A/B 对比的两套路线：严谨直译 vs 学术流畅变体。 */
+const STRICT_COMPARE_OVERRIDES: Pick<TranslationConfig, 'temperature' | 'strictMode'> = {
+  temperature: 0.1,
+  strictMode: true,
+};
+
+const FLUENT_COMPARE_OVERRIDES: Pick<TranslationConfig, 'temperature' | 'strictMode'> = {
+  temperature: 0.35,
+  strictMode: false,
+};
+
+function clampNumber(value: number, min: number, max: number): number {
+  if (!Number.isFinite(value)) return min;
+  return Math.min(max, Math.max(min, value));
+}
+
 function makeId(prefix: string): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') {
     return `${prefix}-${crypto.randomUUID()}`;
@@ -132,6 +185,8 @@ export default function App(): ReactElement {
   const [rightTab, setRightTab] = useState<RightPanelTab>('paragraph');
   const [mobileSheet, setMobileSheet] = useState<MobileSheet>('none');
   const [viewMode, setViewMode] = useState<ReaderViewMode>('bilingual-side');
+  /** 专注 / 禅模式：两侧栏同时收起，只留画布。 */
+  const [zenMode, setZenMode] = useState(false);
 
   /* Document & PDF state */
   const [documents, setDocuments] = useState<PdfDocumentMeta[]>([]);
@@ -139,7 +194,9 @@ export default function App(): ReactElement {
   const [pdfDoc, setPdfDoc] = useState<PDFDocumentProxy | null>(null);
   const [outline, setOutline] = useState<OutlineItem[]>([]);
   const [currentPage, setCurrentPage] = useState(1);
+  const [pageInput, setPageInput] = useState('1');
   const [scale, setScale] = useState<number>(() => loadSettings().defaultScale || 1.2);
+  const [rotation, setRotation] = useState(0);
   const [loadingPdf, setLoadingPdf] = useState(false);
   const [statusToast, setStatusToast] = useState<string | null>(null);
 
@@ -168,9 +225,27 @@ export default function App(): ReactElement {
   const [fullDocProgress, setFullDocProgress] =
     useState<FullDocTranslationProgress>(INITIAL_FULLDOC_PROGRESS);
 
+  /* AI 速读 / 问答 / A-B 对比 */
+  const [digest, setDigest] = useState<PaperDigest | null>(null);
+  const [qaMessages, setQaMessages] = useState<DocumentQAMessage[]>([]);
+  const [comparisons, setComparisons] = useState<Map<string, DualTranslationComparison>>(
+    () => new Map(),
+  );
+  const [comparingIds, setComparingIds] = useState<Set<string>>(() => new Set());
+
+  /* 全文检索 */
+  const [searchOpen, setSearchOpen] = useState(false);
+  const [searchQuery, setSearchQuery] = useState('');
+  const [searchCaseSensitive, setSearchCaseSensitive] = useState(false);
+  const [searchMatches, setSearchMatches] = useState<SearchMatch[]>([]);
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [indexingSearch, setIndexingSearch] = useState(false);
+
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const fullDocRef = useRef<FullDocTranslator | null>(null);
   const pdfDocRef = useRef<PDFDocumentProxy | null>(null);
+  const canvasHostRef = useRef<HTMLElement | null>(null);
+  const lastSearchSignatureRef = useRef('');
 
   const showToast = useCallback((msg: string) => {
     setStatusToast(msg);
@@ -198,6 +273,101 @@ export default function App(): ReactElement {
     await clearTranslationCache();
     showToast('已清空本地翻译缓存');
   }, [showToast]);
+
+  /* PDF 画布护眼滤镜（与 settings.pdfCanvasFilter 双向同步） */
+  const pdfCanvasFilter: PdfCanvasFilter = settings.pdfCanvasFilter ?? 'none';
+
+  const handleCyclePdfCanvasFilter = useCallback(() => {
+    const index = PDF_FILTER_CYCLE.indexOf(pdfCanvasFilter);
+    const next =
+      index === -1 ? PDF_FILTER_CYCLE[0] : PDF_FILTER_CYCLE[(index + 1) % PDF_FILTER_CYCLE.length];
+    handleSettingsChange({ ...settings, pdfCanvasFilter: next });
+    showToast(`画布滤镜：${PDF_FILTER_LABEL[next]}`);
+  }, [pdfCanvasFilter, handleSettingsChange, settings, showToast]);
+
+  /* 页面旋转 */
+  const handleRotatePage = useCallback(() => {
+    setRotation((prev) => {
+      const index = ROTATION_CYCLE.indexOf(prev);
+      return ROTATION_CYCLE[(index + 1) % ROTATION_CYCLE.length];
+    });
+  }, []);
+
+  /* 适应宽度：容器可用像素 / A4 纵向 612pt，夹在 0.6 ~ 2.2 */
+  const handleFitWidth = useCallback(() => {
+    const host = canvasHostRef.current;
+    const hostWidth = host ? host.clientWidth : 0;
+    if (!Number.isFinite(hostWidth) || hostWidth <= 0) {
+      showToast('暂时读不到画布宽度，稍后再试');
+      return;
+    }
+    // 去掉 main 的左右内边距与滚动条余量
+    const usable = hostWidth - 32;
+    if (usable <= 0) {
+      showToast('画布可用宽度过窄，无法适应宽度');
+      return;
+    }
+    const next = clampNumber(usable / PAGE_WIDTH_PT, FIT_WIDTH_MIN, FIT_WIDTH_MAX);
+    setScale(Number(next.toFixed(2)));
+  }, [showToast]);
+
+  /* 直输页码跳转 */
+  useEffect(() => {
+    setPageInput(String(currentPage));
+  }, [currentPage]);
+
+  const commitPageInput = useCallback(() => {
+    if (!pdfDoc) {
+      setPageInput(String(currentPage));
+      return;
+    }
+    const parsed = Number.parseInt(pageInput, 10);
+    if (!Number.isFinite(parsed)) {
+      setPageInput(String(currentPage));
+      return;
+    }
+    const target = clampNumber(Math.round(parsed), 1, pdfDoc.numPages);
+    setCurrentPage(target);
+    setPageInput(String(target));
+  }, [pageInput, currentPage, pdfDoc]);
+
+  const handlePageInputChange = useCallback((event: ChangeEvent<HTMLInputElement>) => {
+    // 只接受数字，避免用户把字母敲进页码框
+    setPageInput(event.target.value.replace(/[^\d]/g, '').slice(0, 6));
+  }, []);
+
+  const handlePageInputKeyDown = useCallback(
+    (event: ReactKeyboardEvent<HTMLInputElement>) => {
+      if (event.key === 'Enter') {
+        event.preventDefault();
+        event.stopPropagation();
+        commitPageInput();
+        event.currentTarget.blur();
+      } else if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        setPageInput(String(currentPage));
+        event.currentTarget.blur();
+      }
+    },
+    [commitPageInput, currentPage],
+  );
+
+  /* 专注 / 禅模式 */
+  const toggleZenMode = useCallback(() => {
+    setZenMode((prev) => {
+      const next = !prev;
+      if (next) {
+        setSidebarOpen(false);
+        setRightPanelOpen(false);
+        setMobileSheet('none');
+      } else {
+        setSidebarOpen(true);
+        setRightPanelOpen(true);
+      }
+      return next;
+    });
+  }, []);
 
   /* Refresh glossary */
   const refreshGlossary = useCallback(async (docId: string | null) => {
@@ -237,6 +407,15 @@ export default function App(): ReactElement {
       setTranslations(new Map());
       setParagraphsByPage(new Map());
       setSelectedParagraphId(null);
+      /* 换文档即清空「AI 速读 / 问答 / A-B 对比」，避免把上一篇文章的结论带过来 */
+      setDigest(null);
+      setQaMessages([]);
+      setComparisons(new Map());
+      setComparingIds(new Set());
+      /* 检索结果属于旧文档，一并清掉 */
+      setSearchMatches([]);
+      setActiveMatchIndex(0);
+      lastSearchSignatureRef.current = '';
 
       try {
         if (pdfDocRef.current) {
@@ -333,6 +512,144 @@ export default function App(): ReactElement {
     }
   }, [pdfDoc, currentPage, paragraphsByPage, ensurePageParagraphs, activeDoc]);
 
+  /* Paragraph & Full-Document Translation */
+  const pageParagraphs = useMemo(
+    () => paragraphsByPage.get(currentPage) ?? [],
+    [paragraphsByPage, currentPage],
+  );
+
+  const allParagraphs = useMemo(() => {
+    const pages = [...paragraphsByPage.keys()].sort((a, b) => a - b);
+    return pages.flatMap((p) => paragraphsByPage.get(p) ?? []);
+  }, [paragraphsByPage]);
+
+  const pageAnnotations = useMemo(
+    () => annotations.filter((a) => a.pageNumber === currentPage),
+    [annotations, currentPage],
+  );
+
+  /** 已有译文的页码集合，供侧栏缩略图 / 大纲打「已译」角标。 */
+  const translatedPages = useMemo(() => {
+    const pages = new Set<number>();
+    for (const result of translations.values()) {
+      if (result && Number.isFinite(result.pageNumber)) pages.add(result.pageNumber);
+    }
+    return pages;
+  }, [translations]);
+
+  /* ---------------------------------------------------------------------- */
+  /* 全文检索：懒索引 + 匹配 + 跳转                                            */
+  /* ---------------------------------------------------------------------- */
+
+  /** 确保整篇段落都进了内存（懒索引），返回可直接检索的语料。 */
+  const buildSearchCorpus = useCallback(async (): Promise<ExtractedParagraph[]> => {
+    if (!pdfDoc) return [];
+
+    const missing: number[] = [];
+    for (let page = 1; page <= pdfDoc.numPages; page += 1) {
+      if (!paragraphsByPage.has(page)) missing.push(page);
+    }
+    if (missing.length === 0) return allParagraphs;
+
+    setIndexingSearch(true);
+    try {
+      const extracted: ExtractedParagraph[] = [];
+      for (const page of missing) {
+        extracted.push(...(await ensurePageParagraphs(pdfDoc, page)));
+      }
+      const merged = [...allParagraphs, ...extracted];
+      merged.sort((a, b) => a.pageNumber - b.pageNumber || a.indexOnPage - b.indexOnPage);
+      return merged;
+    } catch (err) {
+      showToast(`建立全文索引失败：${err instanceof Error ? err.message : String(err)}`);
+      return allParagraphs;
+    } finally {
+      setIndexingSearch(false);
+    }
+  }, [pdfDoc, paragraphsByPage, allParagraphs, ensurePageParagraphs, showToast]);
+
+  const handleOpenSearch = useCallback(() => {
+    if (!pdfDoc) {
+      showToast('请先打开一份 PDF 再使用全文搜索');
+      return;
+    }
+    setSearchOpen(true);
+  }, [pdfDoc, showToast]);
+
+  const handleCloseSearch = useCallback(() => {
+    setSearchOpen(false);
+    lastSearchSignatureRef.current = '';
+  }, []);
+
+  /* 查询变化 → 防抖索引 + 检索 */
+  useEffect(() => {
+    if (!searchOpen) return;
+
+    const trimmed = searchQuery.trim();
+    if (trimmed.length === 0) {
+      setSearchMatches([]);
+      setActiveMatchIndex(0);
+      lastSearchSignatureRef.current = '';
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        const corpus = await buildSearchCorpus();
+        if (cancelled) return;
+
+        const found = searchParagraphs(corpus, trimmed, { caseSensitive: searchCaseSensitive });
+        const signature = `${searchCaseSensitive ? 'cs' : 'ci'}::${trimmed}`;
+
+        setSearchMatches(found);
+        if (lastSearchSignatureRef.current !== signature) {
+          lastSearchSignatureRef.current = signature;
+          setActiveMatchIndex(0);
+          if (found.length > 0) setCurrentPage(found[0].pageNumber);
+        } else if (found.length > 0) {
+          setActiveMatchIndex((prev) => (prev >= found.length ? 0 : prev));
+        }
+      })();
+    }, SEARCH_DEBOUNCE_MS);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchOpen, searchQuery, searchCaseSensitive, buildSearchCorpus]);
+
+  const gotoMatch = useCallback(
+    (index: number) => {
+      if (searchMatches.length === 0) return;
+      const total = searchMatches.length;
+      const bounded = ((index % total) + total) % total;
+      setActiveMatchIndex(bounded);
+      setCurrentPage(searchMatches[bounded].pageNumber);
+    },
+    [searchMatches],
+  );
+
+  const handleSearchPrev = useCallback(() => {
+    gotoMatch(activeMatchIndex - 1);
+  }, [gotoMatch, activeMatchIndex]);
+
+  const handleSearchNext = useCallback(() => {
+    gotoMatch(activeMatchIndex + 1);
+  }, [gotoMatch, activeMatchIndex]);
+
+  const handleToggleCaseSensitive = useCallback(() => {
+    setSearchCaseSensitive((prev) => !prev);
+  }, []);
+
+  /** 交给 PdfPageCanvas 做命中高亮；仅在搜索面板打开时生效。 */
+  const highlightQuery = useMemo(() => {
+    if (!searchOpen) return undefined;
+    const active = searchMatches[activeMatchIndex];
+    const text = (active?.matchText ?? searchQuery).trim();
+    return text.length > 0 ? text : undefined;
+  }, [searchOpen, searchMatches, activeMatchIndex, searchQuery]);
+
   /* Desktop keyboard shortcuts */
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -341,7 +658,18 @@ export default function App(): ReactElement {
         target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable);
       if (inInput) return;
 
+      /* Ctrl/⌘ + F：全文搜索（优先级最高，任何模式下都能唤起） */
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        handleOpenSearch();
+        return;
+      }
+
       if (e.key === 'Escape') {
+        if (searchOpen) {
+          handleCloseSearch();
+          return;
+        }
         setSelection(null);
         setShowSettings(false);
       } else if (e.key === 'ArrowRight' && pdfDoc) {
@@ -354,11 +682,14 @@ export default function App(): ReactElement {
       } else if ((e.ctrlKey || e.metaKey) && e.key === '-') {
         e.preventDefault();
         setScale((s) => Math.max(0.5, Number((s - 0.15).toFixed(2))));
+      } else if (!e.ctrlKey && !e.metaKey && !e.altKey && e.key.toLowerCase() === 'f') {
+        e.preventDefault();
+        toggleZenMode();
       }
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [pdfDoc]);
+  }, [pdfDoc, searchOpen, handleOpenSearch, handleCloseSearch, toggleZenMode]);
 
   /* File upload handler */
   const handleFileChange = useCallback(
@@ -413,6 +744,13 @@ export default function App(): ReactElement {
         setOutline([]);
         setParagraphsByPage(new Map());
         setTranslations(new Map());
+        setDigest(null);
+        setQaMessages([]);
+        setComparisons(new Map());
+        setComparingIds(new Set());
+        setSearchMatches([]);
+        setActiveMatchIndex(0);
+        lastSearchSignatureRef.current = '';
       }
       showToast('已从书库删除文档');
     },
@@ -493,6 +831,20 @@ export default function App(): ReactElement {
     [annotations, activeDoc],
   );
 
+  /** 批注标签：整组覆盖写回，供 Anki / 笔记导出按标签筛选。 */
+  const handleChangeAnnotationTags = useCallback(
+    async (annotationId: string, tags: string[]) => {
+      const target = annotations.find((a) => a.id === annotationId);
+      if (!target || !activeDoc) return;
+      const normalized = Array.from(
+        new Set(tags.map((tag) => tag.trim()).filter((tag) => tag.length > 0)),
+      );
+      await saveAnnotation({ ...target, tags: normalized, updatedAt: Date.now() });
+      setAnnotations(await listAnnotations(activeDoc.id));
+    },
+    [annotations, activeDoc],
+  );
+
   const handleDeleteAnnotation = useCallback(
     async (annotationId: string) => {
       if (!activeDoc) return;
@@ -565,22 +917,6 @@ export default function App(): ReactElement {
     [activeDoc, settings.translation.domain, handleSaveGlossaryEntry],
   );
 
-  /* Paragraph & Full-Document Translation */
-  const pageParagraphs = useMemo(
-    () => paragraphsByPage.get(currentPage) ?? [],
-    [paragraphsByPage, currentPage],
-  );
-
-  const allParagraphs = useMemo(() => {
-    const pages = [...paragraphsByPage.keys()].sort((a, b) => a - b);
-    return pages.flatMap((p) => paragraphsByPage.get(p) ?? []);
-  }, [paragraphsByPage]);
-
-  const pageAnnotations = useMemo(
-    () => annotations.filter((a) => a.pageNumber === currentPage),
-    [annotations, currentPage],
-  );
-
   const runParagraphTranslation = useCallback(
     async (paragraph: ExtractedParagraph, retryFrom?: ParagraphTranslationResult) => {
       setSelectedParagraphId(paragraph.id);
@@ -618,6 +954,73 @@ export default function App(): ReactElement {
       }
     },
     [paragraphsByPage, settings.translation, effectiveGlossary, showToast],
+  );
+
+  /**
+   * 双风格 A/B 对比：同段并发跑「严谨直译（temp 0.1 + strictMode）」与
+   * 「学术流畅变体（temp 0.35 + 非严格）」，结果按 paragraphId 存入 comparisons。
+   *
+   * 两条路线都不走翻译缓存：缓存键只含 strictMode 不含 temperature，
+   * 命中旧结果会抹平风格差异，A/B 就失去意义了。
+   */
+  const handleCompareParagraph = useCallback(
+    async (paragraph: ExtractedParagraph) => {
+      if (comparingIds.has(paragraph.id)) return;
+
+      const list = paragraphsByPage.get(paragraph.pageNumber) ?? [];
+      const idx = list.findIndex((p) => p.id === paragraph.id);
+      const prevContext = idx > 0 ? list[idx - 1].text : undefined;
+      const nextContext = idx >= 0 && idx < list.length - 1 ? list[idx + 1].text : undefined;
+
+      const strictConfig: TranslationConfig = {
+        ...settings.translation,
+        ...STRICT_COMPARE_OVERRIDES,
+      };
+      const fluentConfig: TranslationConfig = {
+        ...settings.translation,
+        ...FLUENT_COMPARE_OVERRIDES,
+      };
+
+      setComparingIds((prev) => new Set(prev).add(paragraph.id));
+      try {
+        const [strictResult, fluentResult] = await Promise.all([
+          translateParagraph({
+            paragraph,
+            prevContext,
+            nextContext,
+            config: strictConfig,
+            glossary: effectiveGlossary,
+          }),
+          translateParagraph({
+            paragraph,
+            prevContext,
+            nextContext,
+            config: fluentConfig,
+            glossary: effectiveGlossary,
+          }),
+        ]);
+
+        const comparison: DualTranslationComparison = {
+          paragraphId: paragraph.id,
+          strictResult,
+          fluentResult,
+        };
+        setComparisons((prev) => {
+          const next = new Map(prev);
+          next.set(paragraph.id, comparison);
+          return next;
+        });
+      } catch (err) {
+        showToast(`A/B 对比失败：${err instanceof Error ? err.message : String(err)}`);
+      } finally {
+        setComparingIds((prev) => {
+          const next = new Set(prev);
+          next.delete(paragraph.id);
+          return next;
+        });
+      }
+    },
+    [comparingIds, paragraphsByPage, settings.translation, effectiveGlossary, showToast],
   );
 
   const handleTranslateCurrentPage = useCallback(async () => {
@@ -677,6 +1080,26 @@ export default function App(): ReactElement {
     downloadTextFile(`${title}-bilingual.html`, html, 'text/html;charset=utf-8');
   }, [activeDoc, allParagraphs, translations]);
 
+  /* 学习产物导出：阅读笔记（含 Paper Digest）与 Anki 卡片 */
+  const handleExportStudyNote = useCallback(() => {
+    const title = activeDoc?.title || 'VeritasPDF';
+    const md = exportStudyNoteMarkdown({
+      docTitle: title,
+      annotations,
+      glossary: effectiveGlossary,
+      digest,
+    });
+    downloadTextFile(`${title}-study-note.md`, md, 'text/markdown;charset=utf-8');
+    showToast('已导出阅读笔记（Markdown）');
+  }, [activeDoc, annotations, effectiveGlossary, digest, showToast]);
+
+  const handleExportAnkiCsv = useCallback(() => {
+    const title = activeDoc?.title || 'VeritasPDF';
+    const csv = exportAnkiCsv(effectiveGlossary, annotations);
+    downloadTextFile(`${title}-anki.csv`, csv, 'text/csv;charset=utf-8');
+    showToast('已导出 Anki 卡片（CSV · UTF-8 BOM）');
+  }, [activeDoc, effectiveGlossary, annotations, showToast]);
+
   const themeClass =
     settings.theme === 'light'
       ? 'bg-slate-100 text-slate-900'
@@ -725,7 +1148,7 @@ export default function App(): ReactElement {
           )}
         </div>
 
-        {/* Center: Page nav & Zoom */}
+        {/* Center: Page nav, direct page input, zoom, fit-width & rotation */}
         <div className="flex items-center gap-1">
           <button
             type="button"
@@ -736,9 +1159,25 @@ export default function App(): ReactElement {
           >
             <ChevronLeft className="h-4 w-4" />
           </button>
-          <span className="min-w-[56px] text-center text-xs tabular-nums text-slate-200">
-            {currentPage} / {pdfDoc?.numPages ?? 0}
+
+          {/* 直输页码：输入即跳，Enter 生效，Esc 还原 */}
+          <span className="flex items-center gap-0.5 text-xs tabular-nums text-slate-200">
+            <input
+              type="text"
+              inputMode="numeric"
+              value={pageInput}
+              disabled={!pdfDoc}
+              onChange={handlePageInputChange}
+              onKeyDown={handlePageInputKeyDown}
+              onBlur={commitPageInput}
+              onFocus={(event) => event.currentTarget.select()}
+              aria-label="当前页码，输入后回车跳转"
+              title="输入页码后回车直达"
+              className="w-9 rounded bg-transparent px-1 py-0.5 text-center text-xs tabular-nums text-slate-100 outline-none hover:bg-slate-800 focus:bg-slate-800 focus:ring-1 focus:ring-indigo-500/70 disabled:opacity-40"
+            />
+            <span className="text-slate-400">/ {pdfDoc?.numPages ?? 0}</span>
           </span>
+
           <button
             type="button"
             onClick={() => pdfDoc && setCurrentPage((p) => Math.min(pdfDoc.numPages, p + 1))}
@@ -770,10 +1209,68 @@ export default function App(): ReactElement {
           >
             <ZoomIn className="h-4 w-4" />
           </button>
+
+          <button
+            type="button"
+            onClick={handleFitWidth}
+            disabled={!pdfDoc}
+            className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 disabled:opacity-35"
+            title="适应宽度（612pt 页宽换算，0.6–2.2 倍）"
+          >
+            <Maximize2 className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={handleRotatePage}
+            disabled={!pdfDoc}
+            className={`rounded-lg p-1.5 disabled:opacity-35 ${
+              rotation === 0 ? 'text-slate-300 hover:bg-slate-800' : 'bg-slate-800 text-indigo-300'
+            }`}
+            title={`旋转页面（当前 ${rotation}°，点击 +90°）`}
+          >
+            <RotateCw className="h-4 w-4" />
+          </button>
         </div>
 
-        {/* Right: Annotation tools, View Mode, Open, Settings */}
+        {/* Right: Pro reading tools, annotation tools, open, settings */}
         <div className="flex items-center gap-1">
+          <button
+            type="button"
+            onClick={handleOpenSearch}
+            className={`rounded-lg p-1.5 ${
+              searchOpen ? 'bg-slate-800 text-indigo-300' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+            title="全文搜索 (Ctrl+F)"
+          >
+            <Search className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={handleCyclePdfCanvasFilter}
+            aria-pressed={pdfCanvasFilter !== 'none'}
+            className={`hidden rounded-lg p-1.5 sm:inline-flex ${
+              pdfCanvasFilter !== 'none'
+                ? 'bg-slate-800 text-emerald-300'
+                : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+            title={`画布护眼滤镜：${PDF_FILTER_LABEL[pdfCanvasFilter]}（点击循环 原色 → 夜间反色 → 羊皮纸）`}
+          >
+            <Contrast className="h-4 w-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={toggleZenMode}
+            aria-pressed={zenMode}
+            className={`rounded-lg p-1.5 ${
+              zenMode ? 'bg-indigo-600 text-white' : 'text-slate-300 hover:bg-slate-800 hover:text-white'
+            }`}
+            title="专注 / 禅模式 (F)：收起两侧栏"
+          >
+            <Focus className="h-4 w-4" />
+          </button>
+
           <div className="hidden items-center rounded-lg border border-slate-800 bg-slate-950/60 p-0.5 lg:flex">
             {(
               [
@@ -901,6 +1398,7 @@ export default function App(): ReactElement {
               }}
               onChangeAnnotationComment={(id, c) => void handleChangeAnnotationComment(id, c)}
               onChangeAnnotationColor={(id, c) => void handleChangeAnnotationColor(id, c)}
+              onChangeAnnotationTags={(id, tags) => void handleChangeAnnotationTags(id, tags)}
               onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
               onExportAnnotationsMarkdown={handleExportAnnotationsMarkdown}
               onExportAnnotationsJson={handleExportAnnotationsJson}
@@ -909,12 +1407,20 @@ export default function App(): ReactElement {
               glossaryEntries={glossaryEntries}
               onSaveGlossaryEntry={(e) => void handleSaveGlossaryEntry(e)}
               onDeleteGlossaryEntry={(id) => void handleDeleteGlossaryEntry(id)}
+              pdfDocument={pdfDoc}
+              translatedPages={translatedPages}
+              allParagraphs={allParagraphs}
+              onExportAnkiCsv={handleExportAnkiCsv}
+              onExportStudyNote={handleExportStudyNote}
             />
           </aside>
         )}
 
         {/* Center PDF Reader Canvas */}
-        <main className="relative flex min-w-0 flex-1 flex-col items-center overflow-auto px-3 py-5">
+        <main
+          ref={canvasHostRef}
+          className="relative flex min-w-0 flex-1 flex-col items-center overflow-auto px-3 py-5"
+        >
           {loadingPdf && (
             <div className="my-auto text-sm text-slate-400">正在加载 PDF 并重建段落版面...</div>
           )}
@@ -947,9 +1453,14 @@ export default function App(): ReactElement {
 
           {!loadingPdf && pdfDoc && (
             <PdfPageCanvas
+              /* 页码或旋转变化即重挂画布，保证位图 / 文字层几何与之一致 */
+              key={`${currentPage}-${rotation}`}
               pdfDocument={pdfDoc}
               pageNumber={currentPage}
               scale={isMobile ? Math.min(scale, 1.05) : scale}
+              canvasFilter={pdfCanvasFilter}
+              rotation={rotation}
+              highlightQuery={highlightQuery}
               annotations={pageAnnotations}
               paragraphs={pageParagraphs}
               translations={translations}
@@ -1011,6 +1522,15 @@ export default function App(): ReactElement {
               onExportBilingualMarkdown={handleExportBilingualMarkdown}
               onExportBilingualHtml={handleExportBilingualHtml}
               onJumpToPage={(p) => setCurrentPage(p)}
+              config={settings.translation}
+              digest={digest}
+              onDigestChange={setDigest}
+              qaMessages={qaMessages}
+              onQaMessagesChange={setQaMessages}
+              onExportStudyNote={handleExportStudyNote}
+              comparisons={comparisons}
+              comparingIds={comparingIds}
+              onCompareParagraph={(p) => void handleCompareParagraph(p)}
             />
           </aside>
         )}
@@ -1057,6 +1577,7 @@ export default function App(): ReactElement {
                     }}
                     onChangeAnnotationComment={(id, c) => void handleChangeAnnotationComment(id, c)}
                     onChangeAnnotationColor={(id, c) => void handleChangeAnnotationColor(id, c)}
+                    onChangeAnnotationTags={(id, tags) => void handleChangeAnnotationTags(id, tags)}
                     onDeleteAnnotation={(id) => void handleDeleteAnnotation(id)}
                     onExportAnnotationsMarkdown={handleExportAnnotationsMarkdown}
                     onExportAnnotationsJson={handleExportAnnotationsJson}
@@ -1065,6 +1586,11 @@ export default function App(): ReactElement {
                     glossaryEntries={glossaryEntries}
                     onSaveGlossaryEntry={(e) => void handleSaveGlossaryEntry(e)}
                     onDeleteGlossaryEntry={(id) => void handleDeleteGlossaryEntry(id)}
+                    pdfDocument={pdfDoc}
+                    translatedPages={translatedPages}
+                    allParagraphs={allParagraphs}
+                    onExportAnkiCsv={handleExportAnkiCsv}
+                    onExportStudyNote={handleExportStudyNote}
                     onClose={() => setMobileSheet('none')}
                   />
                 ) : (
@@ -1096,6 +1622,15 @@ export default function App(): ReactElement {
                       setCurrentPage(p);
                       setMobileSheet('none');
                     }}
+                    config={settings.translation}
+                    digest={digest}
+                    onDigestChange={setDigest}
+                    qaMessages={qaMessages}
+                    onQaMessagesChange={setQaMessages}
+                    onExportStudyNote={handleExportStudyNote}
+                    comparisons={comparisons}
+                    comparingIds={comparingIds}
+                    onCompareParagraph={(p) => void handleCompareParagraph(p)}
                   />
                 )}
               </div>
@@ -1147,6 +1682,23 @@ export default function App(): ReactElement {
             <span>设置</span>
           </button>
         </nav>
+      )}
+
+      {/* Full-Text Search Overlay (Ctrl+F) */}
+      {searchOpen && (
+        <SearchBar
+          query={searchQuery}
+          onQueryChange={setSearchQuery}
+          caseSensitive={searchCaseSensitive}
+          onToggleCaseSensitive={handleToggleCaseSensitive}
+          matches={searchMatches}
+          activeIndex={activeMatchIndex}
+          onSelectMatch={gotoMatch}
+          onPrev={handleSearchPrev}
+          onNext={handleSearchNext}
+          onClose={handleCloseSearch}
+          isIndexing={indexingSearch}
+        />
       )}
 
       {/* Selection Popover (Word Translation + Quick Annotation) */}

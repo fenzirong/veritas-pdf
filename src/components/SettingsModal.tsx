@@ -16,6 +16,7 @@ import type { ReactElement } from 'react';
 import {
   BookOpen,
   Check,
+  Contrast,
   Eye,
   EyeOff,
   Layers,
@@ -31,6 +32,7 @@ import {
 import type {
   AnnotationColor,
   AppSettings,
+  PdfCanvasFilter,
   TranslationConfig,
   TranslationDomain,
   TranslationProviderKind,
@@ -161,6 +163,24 @@ const COLOR_OPTIONS: ReadonlyArray<{ value: AnnotationColor; label: string; hex:
   { value: 'blue', label: '蓝', hex: '#4a9df5' },
   { value: 'pink', label: '粉', hex: '#f068a0' },
   { value: 'purple', label: '紫', hex: '#a679f2' },
+];
+
+/**
+ * PDF 画布护眼滤镜。
+ *
+ * 逐像素作用于 `<canvas>` 上的 PDF 位图，不改变标注层与文字层配色，
+ * 因此夜间反色 / 羊皮纸不会污染批注颜色与选中态。
+ */
+const PDF_FILTER_OPTIONS: ReadonlyArray<{
+  value: PdfCanvasFilter;
+  label: string;
+  hint: string;
+  Icon: typeof Sun;
+}> = [
+  { value: 'none', label: '原色', hint: '按 PDF 原始 CMYK/RGB 呈现', Icon: Sun },
+  { value: 'dark-invert', label: '夜间反色护眼', hint: '位图反色 + 亮度压低，深夜不刺眼', Icon: Moon },
+  { value: 'sepia', label: '羊皮纸护眼', hint: '暖褐色调，长时间阅读更柔和', Icon: BookOpen },
+  { value: 'high-contrast', label: '高对比度', hint: '提亮背景、加深字色，弱光环境更清晰', Icon: Contrast },
 ];
 
 /* -------------------------------------------------------------------------- */
@@ -295,6 +315,7 @@ export function SettingsModal({
   const [cleared, setCleared] = useState(false);
 
   const translation = settings.translation;
+  const pdfCanvasFilter: PdfCanvasFilter = settings.pdfCanvasFilter ?? 'none';
 
   const update = (patch: Partial<AppSettings>): void => onChange({ ...settings, ...patch });
   const updateTranslation = (patch: Partial<TranslationConfig>): void =>
@@ -591,6 +612,44 @@ export function SettingsModal({
                       }
                     >
                       <Icon size={13} aria-hidden />
+                      {label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
+            <div className="flex flex-col gap-1">
+              <span className="vp-text-muted text-[11px] font-medium">
+                PDF 画布护眼滤镜
+                <span className="ml-1 text-[10px] font-normal">
+                  · 工具栏按钮可在 原色 → 夜间反色 → 羊皮纸 间循环
+                </span>
+              </span>
+              <div className="grid grid-cols-2 gap-1.5">
+                {PDF_FILTER_OPTIONS.map(({ value, label, hint, Icon }) => {
+                  const active = pdfCanvasFilter === value;
+                  return (
+                    <button
+                      key={value}
+                      type="button"
+                      className="vp-btn gap-1 py-1.5 text-[11.5px]"
+                      aria-pressed={active}
+                      aria-label={`PDF 画布滤镜：${label}`}
+                      title={hint}
+                      onClick={() => update({ pdfCanvasFilter: value })}
+                      style={
+                        active
+                          ? {
+                              borderColor: 'var(--vp-accent)',
+                              color: 'var(--vp-accent-text)',
+                              background:
+                                'color-mix(in srgb, var(--vp-accent) 14%, var(--vp-surface-2))',
+                            }
+                          : undefined
+                      }
+                    >
+                      {active ? <Check size={12} aria-hidden /> : <Icon size={13} aria-hidden />}
                       {label}
                     </button>
                   );

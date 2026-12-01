@@ -180,12 +180,63 @@ export interface TextSelectionInfo {
   anchorY: number;
 }
 
-export type SidebarTab = 'library' | 'outline' | 'annotations' | 'glossary';
-export type RightPanelTab = 'paragraph' | 'fulldoc' | 'qa';
+export type SidebarTab = 'library' | 'thumbnails' | 'outline' | 'annotations' | 'glossary';
+export type RightPanelTab = 'paragraph' | 'fulldoc' | 'assistant' | 'qa';
 export type ReaderViewMode = 'single' | 'bilingual-side' | 'bilingual-overlay';
+export type PdfCanvasFilter = 'none' | 'dark-invert' | 'sepia' | 'high-contrast';
+
+export interface SearchMatch {
+  id: string;
+  pageNumber: number;
+  paragraphId: string;
+  matchText: string;
+  snippetBefore: string;
+  snippetAfter: string;
+}
+
+export interface ExtractedTermCandidate {
+  sourceTerm: string;
+  suggestedTarget: string;
+  frequency: number;
+  kind: 'acronym' | 'phrase' | 'technical';
+  sampleContext: string;
+}
+
+export interface GroundedCitation {
+  pageNumber: number;
+  paragraphId: string;
+  excerpt: string;
+}
+
+export interface PaperDigest {
+  title: string;
+  researchQuestion: string;
+  methodology: string;
+  keyContributions: string[];
+  quantitativeFindings: string[];
+  limitations: string[];
+  citations: GroundedCitation[];
+  provider: TranslationProviderKind;
+  generatedAt: number;
+}
+
+export interface DocumentQAMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  content: string;
+  citations: GroundedCitation[];
+  createdAt: number;
+}
+
+export interface DualTranslationComparison {
+  paragraphId: string;
+  strictResult: ParagraphTranslationResult;
+  fluentResult: ParagraphTranslationResult;
+}
 
 export interface AppSettings {
   theme: 'dark' | 'light' | 'sepia';
+  pdfCanvasFilter?: PdfCanvasFilter;
   defaultScale: number;
   defaultAnnotationColor: AnnotationColor;
   showInlineTranslationOverlay: boolean;

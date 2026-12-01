@@ -9,6 +9,13 @@
  *  - 本文档（docId = 当前文档 id）：只在该 PDF 中生效，优先级更高。
  *
  * 本组件是受控组件：条目的持久化由上层完成，这里只负责表单、检索与展示。
+ *
+ * 付费级学术阅读器能力：
+ *  - 「自动抽取论文术语」：把全文段落交给 `extractGlossaryCandidates`，
+ *    以内联可折叠候选列表呈现（缩写 / 词组 / 术语 + 频次 + 可编辑中文译法），
+ *    支持单条「加入」与「一键全部加入」，省掉逐条手敲。
+ *  - 「导出 Anki CSV」：只在上层提供 `onExportAnkiCsv` 时出现；CSV 生成由
+ *    studyExportService 负责，本组件不碰文件系统。
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -16,14 +23,20 @@ import type { FormEvent, ReactNode } from 'react';
 import {
   BookOpen,
   Check,
+  ChevronDown,
+  ChevronRight,
+  Download,
   Globe,
+  ListPlus,
   Plus,
   Search,
   Sparkles,
   Trash2,
+  Wand2,
   X,
 } from 'lucide-react';
-import type { GlossaryEntry } from '../types';
+import type { ExtractedParagraph, ExtractedTermCandidate, GlossaryEntry } from '../types';
+import { extractGlossaryCandidates } from '../services/termExtractor';
 
 /* -------------------------------------------------------------------------- */
 /* Props                                                                       */
@@ -35,6 +48,10 @@ export interface GlossaryPanelProps {
   entries: GlossaryEntry[];
   onSaveEntry: (entry: GlossaryEntry) => void;
   onDeleteEntry: (id: string) => void;
+  /** 全文段落：术语自动抽取的语料来源（缺省时抽取按钮只会提示无正文） */
+  allParagraphs?: ExtractedParagraph[];
+  /** 提供后标题栏出现「导出 Anki CSV」；导出实现由上层负责 */
+  onExportAnkiCsv?: () => void;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -94,6 +111,25 @@ const DOMAIN_SUGGESTIONS = [
   'finance',
   'general',
 ];
+
+/* -------------------------------------------------------------------------- */
+/* 候选术语展示                                                                */
+/* -------------------------------------------------------------------------- */
+
+/** 一次「自动抽取」最多呈现的候选数（与 termExtractor 默认值一致） */
+const MAX_CANDIDATES = 15;
+
+const CANDIDATE_KIND_LABEL: Record<ExtractedTermCandidate['kind'], string> = {
+  acronym: '缩写',
+  phrase: '词组',
+  technical: '术语',
+};
+
+const CANDIDATE_KIND_BADGE: Record<ExtractedTermCandidate['kind'], string> = {
+  acronym: 'bg-violet-500/15 text-violet-300 ring-violet-500/30',
+  phrase: 'bg-sky-500/15 text-sky-300 ring-sky-500/30',
+  technical: 'bg-emerald-500/15 text-emerald-300 ring-emerald-500/30',
+};
 
 /* -------------------------------------------------------------------------- */
 /* 工具                                                                        */
@@ -176,6 +212,8 @@ export function GlossaryPanel({
   entries,
   onSaveEntry,
   onDeleteEntry,
+  allParagraphs,
+  onExportAnkiCsv,
 }: GlossaryPanelProps) {
   const [sourceTerm, setSourceTerm] = useState('');
   const [targetTerm, setTargetTerm] = useState('');
@@ -187,6 +225,13 @@ export function GlossaryPanel({
   const [query, setQuery] = useState('');
   const [scopeFilter, setScopeFilter] = useState<'all' | Scope>('all');
   const [pendingDeleteId, setPendingDeleteId] = useState<string | null>(null);
+  /** null 表示尚未抽取（候选面板不渲染）；空数组表示抽取过但没有候选 */
+  const [candidates, setCandidates] = useState<ExtractedTermCandidate[] | null>(null);
+  const [candidatesOpen, setCandidatesOpen] = useState(true);
+  /** 候选源术语 → 用户可编辑的中文译法 */
+  const [candidateTargets, setCandidateTargets] = useState<Record<string, string>>({});
+  /** 上一次因译法为空而受阻的候选（只用于给那一行报错） */
+  const [candidateIssue, setCandidateIssue] = useState<string | null>(null);
 
   const noticeTimer = useRef<number | null>(null);
 
@@ -194,6 +239,13 @@ export function GlossaryPanel({
   useEffect(() => {
     if (!docId && scope === 'document') setScope('global');
   }, [docId, scope]);
+
+  /** 换文档时丢弃上一份文档的候选列表，避免把 A 论文的候选加到 B 论文上 */
+  useEffect(() => {
+    setCandidates(null);
+    setCandidateTargets({});
+    setCandidateIssue(null);
+  }, [docId]);
 
   useEffect(
     () => () => {
@@ -307,6 +359,112 @@ export function GlossaryPanel({
     }
   };
 
+  /* ------------------------- 自动抽取论文术语 --------------------------- */
+
+  /** 候选术语写入当前作用域：有文档上下文时默认落到「本文档」 */
+  const resolveCandidateScope = useCallback(
+    (): Scope => (scope === 'document' && docId ? 'document' : 'global'),
+    [docId, scope],
+  );
+
+  /** 写入一条候选；返回结果供调用方汇总播报 */
+  const addCandidateEntry = useCallback(
+    (candidate: ExtractedTermCandidate, target: string): 'added' | 'duplicate' | 'invalid' => {
+      const sourceLabel = candidate.sourceTerm.trim();
+      const targetLabel = target.trim();
+      if (!sourceLabel || !targetLabel) return 'invalid';
+
+      const targetScope = resolveCandidateScope();
+      const scopeKey = targetScope === 'document' ? docId : '';
+      const key = `${scopeKey ?? ''}::${normalize(sourceLabel)}`;
+      if (existingKeys.has(key)) return 'duplicate';
+
+      onSaveEntry(
+        makeEntry(
+          {
+            sourceTerm: sourceLabel,
+            targetTerm: targetLabel,
+            domain: '',
+            // 原文语境直接进备注：Anki 导出的 Context 列因此自带例句
+            notes: candidate.sampleContext ? `原文语境：${candidate.sampleContext}` : '',
+          },
+          targetScope,
+        ),
+      );
+      existingKeys.add(key);
+      return 'added';
+    },
+    [docId, existingKeys, makeEntry, onSaveEntry, resolveCandidateScope],
+  );
+
+  const handleExtractCandidates = () => {
+    const paragraphs = allParagraphs ?? [];
+    const found = extractGlossaryCandidates(paragraphs, entries, MAX_CANDIDATES);
+
+    const drafts: Record<string, string> = {};
+    for (const candidate of found) drafts[candidate.sourceTerm] = candidate.suggestedTarget;
+
+    setCandidateTargets(drafts);
+    setCandidates(found);
+    setCandidatesOpen(true);
+    setCandidateIssue(null);
+    setError(null);
+
+    if (paragraphs.length === 0) {
+      announce('尚未解析到正文段落，请先打开论文。');
+      return;
+    }
+    announce(found.length === 0 ? '未发现值得加入的新术语。' : `抽取到 ${found.length} 个候选术语`);
+  };
+
+  const handleCloseCandidates = () => {
+    setCandidates(null);
+    setCandidateTargets({});
+    setCandidateIssue(null);
+  };
+
+  const handleAddCandidate = (candidate: ExtractedTermCandidate) => {
+    const result = addCandidateEntry(candidate, candidateTargets[candidate.sourceTerm] ?? '');
+
+    if (result === 'invalid') {
+      setCandidateIssue(candidate.sourceTerm);
+      return;
+    }
+
+    setCandidateIssue(null);
+    setCandidates((previous) =>
+      previous ? previous.filter((item) => item.sourceTerm !== candidate.sourceTerm) : previous,
+    );
+    announce(
+      result === 'added'
+        ? `已加入术语「${candidate.sourceTerm}」`
+        : `「${candidate.sourceTerm}」已在术语库中`,
+    );
+  };
+
+  const handleAddAllCandidates = () => {
+    if (!candidates || candidates.length === 0) return;
+
+    let added = 0;
+    let duplicate = 0;
+    const stillMissing: ExtractedTermCandidate[] = [];
+
+    for (const candidate of candidates) {
+      const result = addCandidateEntry(candidate, candidateTargets[candidate.sourceTerm] ?? '');
+      if (result === 'added') added += 1;
+      else if (result === 'duplicate') duplicate += 1;
+      else stillMissing.push(candidate);
+    }
+
+    setCandidates(stillMissing);
+    setCandidateIssue(null);
+
+    const parts = [`已加入 ${added} 条`];
+    if (duplicate > 0) parts.push(`跳过 ${duplicate} 条已存在`);
+    if (stillMissing.length > 0) parts.push(`${stillMissing.length} 条待补中文译法`);
+    announce(parts.join('，'));
+  };
+
   /* ----------------------------- 过滤 ---------------------------------- */
 
   const filtered = useMemo(() => {
@@ -350,7 +508,20 @@ export function GlossaryPanel({
             <span className="tabular-nums text-zinc-300">{docCount}</span> 条 · 命中即强制服从
           </p>
         </div>
-        <Badge className="bg-zinc-900 text-zinc-400 ring-zinc-700">{entries.length} 条</Badge>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {onExportAnkiCsv ? (
+            <button
+              type="button"
+              onClick={onExportAnkiCsv}
+              title="导出术语表与标注为 Anki 可直接导入的 CSV（UTF-8 BOM，中英对照）"
+              className="inline-flex min-h-7 items-center gap-1 rounded-lg border border-zinc-700 px-2 text-[11px] font-medium text-zinc-300 transition-colors hover:border-emerald-500/50 hover:text-emerald-300 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+            >
+              <Download className="size-3" aria-hidden />
+              导出 Anki CSV
+            </button>
+          ) : null}
+          <Badge className="bg-zinc-900 text-zinc-400 ring-zinc-700">{entries.length} 条</Badge>
+        </div>
       </header>
 
       {/* 新增表单 */}
@@ -493,6 +664,15 @@ export function GlossaryPanel({
             <Sparkles className="size-3.5" aria-hidden />
             载入学术示例术语
           </button>
+          <button
+            type="button"
+            onClick={handleExtractCandidates}
+            title="扫描全文段落，自动抽取缩写、学术词组与高频技术术语"
+            className="inline-flex min-h-8 items-center justify-center gap-1.5 rounded-lg border border-emerald-600/40 bg-emerald-500/10 px-3 py-1 text-xs font-medium text-emerald-200 transition-colors hover:border-emerald-500/60 hover:bg-emerald-500/15 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+          >
+            <Wand2 className="size-3.5" aria-hidden />
+            自动抽取论文术语
+          </button>
           {notice ? (
             <span
               role="status"
@@ -504,6 +684,132 @@ export function GlossaryPanel({
           ) : null}
         </div>
       </form>
+
+      {/* 自动抽取的候选术语：内联、可折叠、逐条可加入 */}
+      {candidates ? (
+        <section
+          aria-label="自动抽取的术语候选"
+          className="shrink-0 border-b border-zinc-800/80 bg-emerald-500/[0.04] px-3 py-2 md:px-4"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <button
+              type="button"
+              onClick={() => setCandidatesOpen((open) => !open)}
+              aria-expanded={candidatesOpen}
+              className="flex min-w-0 items-center gap-1 rounded-md text-[12px] font-medium text-zinc-200 transition-colors hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+            >
+              {candidatesOpen ? (
+                <ChevronDown className="size-3.5 shrink-0 text-zinc-500" aria-hidden />
+              ) : (
+                <ChevronRight className="size-3.5 shrink-0 text-zinc-500" aria-hidden />
+              )}
+              <Sparkles className="size-3.5 shrink-0 text-emerald-400" aria-hidden />
+              <span className="truncate">
+                候选术语 <span className="tabular-nums">{candidates.length}</span> 条 · 确认译法后加入
+              </span>
+            </button>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                onClick={handleAddAllCandidates}
+                disabled={candidates.length === 0}
+                className="inline-flex min-h-7 items-center gap-1 rounded-lg bg-emerald-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-emerald-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60 disabled:cursor-not-allowed disabled:bg-zinc-800 disabled:text-zinc-500"
+              >
+                <ListPlus className="size-3" aria-hidden />
+                一键全部加入
+              </button>
+              <button
+                type="button"
+                onClick={handleCloseCandidates}
+                aria-label="关闭候选术语列表"
+                title="关闭候选列表"
+                className="inline-flex min-h-7 min-w-7 items-center justify-center rounded-lg border border-zinc-800 text-zinc-500 transition-colors hover:text-zinc-200 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+              >
+                <X className="size-3.5" aria-hidden />
+              </button>
+            </div>
+          </div>
+
+          {candidatesOpen ? (
+            candidates.length === 0 ? (
+              <p className="mt-1.5 rounded-lg border border-zinc-800 bg-zinc-900/50 px-2 py-2 text-[11px] leading-relaxed text-zinc-500">
+                候选已处理完毕。再次点击「自动抽取论文术语」可重新扫描正文。
+              </p>
+            ) : (
+              <ul className="mt-1.5 max-h-72 space-y-1.5 overflow-y-auto overscroll-contain pr-0.5">
+                {candidates.map((candidate) => {
+                  const draft = candidateTargets[candidate.sourceTerm] ?? '';
+                  const hasIssue = candidateIssue === candidate.sourceTerm;
+                  return (
+                    <li
+                      key={candidate.sourceTerm}
+                      className="rounded-xl border border-zinc-800 bg-zinc-900/60 px-2 py-1.5"
+                    >
+                      <div className="flex items-start gap-1.5">
+                        <div className="min-w-0 flex-1">
+                          <div className="flex flex-wrap items-center gap-1">
+                            <span className="break-words text-[12.5px] font-medium text-zinc-100">
+                              {candidate.sourceTerm}
+                            </span>
+                            <Badge className={CANDIDATE_KIND_BADGE[candidate.kind]}>
+                              {CANDIDATE_KIND_LABEL[candidate.kind]}
+                            </Badge>
+                            <Badge className="bg-zinc-800 tabular-nums text-zinc-400 ring-zinc-700">
+                              ×{candidate.frequency}
+                            </Badge>
+                          </div>
+
+                          {candidate.sampleContext ? (
+                            <p className="mt-0.5 line-clamp-2 text-[10.5px] leading-relaxed text-zinc-600">
+                              {candidate.sampleContext}
+                            </p>
+                          ) : null}
+
+                          <input
+                            value={draft}
+                            onChange={(event) => {
+                              const next = event.target.value;
+                              setCandidateTargets((previous) => ({
+                                ...previous,
+                                [candidate.sourceTerm]: next,
+                              }));
+                              if (hasIssue && next.trim()) setCandidateIssue(null);
+                            }}
+                            placeholder="填写中文译法"
+                            aria-label={`${candidate.sourceTerm} 的中文译法`}
+                            spellCheck={false}
+                            autoComplete="off"
+                            className={cx(
+                              inputClass,
+                              'mt-1 min-h-7 py-1 text-[11.5px]',
+                              hasIssue &&
+                                'border-rose-500/70 focus:border-rose-500 focus:ring-rose-500/30',
+                            )}
+                          />
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleAddCandidate(candidate)}
+                          title={draft.trim() ? `加入「${candidate.sourceTerm}」` : '请先填写中文译法'}
+                          className="inline-flex min-h-7 shrink-0 items-center gap-1 rounded-lg bg-emerald-600 px-2 text-[11px] font-medium text-white transition-colors hover:bg-emerald-500 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500/60"
+                        >
+                          <Plus className="size-3" aria-hidden />
+                          加入
+                        </button>
+                      </div>
+
+                      {hasIssue ? (
+                        <p className="mt-1 text-[10.5px] text-rose-300">请先填写中文译法再加入。</p>
+                      ) : null}
+                    </li>
+                  );
+                })}
+              </ul>
+            )
+          ) : null}
+        </section>
+      ) : null}
 
       {/* 检索 */}
       <div className="shrink-0 space-y-1.5 px-3 py-2 md:px-4">

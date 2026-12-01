@@ -13,16 +13,25 @@
  *
  * All geometry that crosses this component boundary is normalized top-left `[0, 1]`
  * page space, so nothing here depends on the current zoom level.
+ *
+ * Paid-reader affordances added on top of the Zotero layer stack:
+ *   - eye-care canvas filter (`canvasFilter`): dark-invert / sepia / high-contrast,
+ *     applied to the bitmap only so the transparent text layer keeps working.
+ *   - page rotation (`rotation`): 0/90/180/270 whole-frame rotation with a
+ *     swapped bounding box, so the surrounding reader layout never reflows.
+ *   - search hit highlight (`highlightQuery`): Ctrl+F hits get an amber wash in
+ *     the text layer, instantly visible on the page.
  */
 
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type {
+  CSSProperties,
   MouseEvent as ReactMouseEvent,
   PointerEvent as ReactPointerEvent,
   ReactElement,
 } from 'react';
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import { Languages, StickyNote } from 'lucide-react';
+import { Highlighter, Languages, StickyNote } from 'lucide-react';
 
 import { extractPageTextItems, renderPageToCanvas } from '../services/pdfService';
 import type { RawTextItem } from '../services/paragraphExtractor';
@@ -32,6 +41,7 @@ import type {
   NormalizedRect,
   ParagraphTranslationResult,
   PdfAnnotation,
+  PdfCanvasFilter,
   TextSelectionInfo,
   TranslationQAReport,
 } from '../types';
@@ -59,6 +69,23 @@ export interface PdfPageCanvasProps {
   onSelectAnnotation: (annotation: PdfAnnotation) => void;
   onSelectParagraph: (paragraph: ExtractedParagraph) => void;
   onTranslateParagraph: (paragraph: ExtractedParagraph) => void;
+  /**
+   * Eye-care filter applied to the rendered page bitmap.
+   * `'dark-invert'` is the PDF Expert / MarginNote night mode: white paper turns
+   * dark while diagrams and figures keep their hue.
+   * @default 'none'
+   */
+  canvasFilter?: PdfCanvasFilter;
+  /**
+   * Page rotation in degrees, normalized to the nearest right angle.
+   * @default 0
+   */
+  rotation?: number;
+  /**
+   * Ctrl+F query. When its trimmed length is >= 2, every text-layer span whose
+   * text contains it (case-insensitive) is washed with amber.
+   */
+  highlightQuery?: string;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -112,6 +139,63 @@ const COLOR_STYLES: Record<AnnotationColor, ColorStyle> = {
 const PIN_SIZE = 0.024;
 const MIN_DRAG_SIZE = 0.005;
 const CONTEXT_RADIUS = 180;
+/** 搜索高亮的最短查询长度：单字符会把整页洗成琥珀色 */
+const MIN_HIGHLIGHT_QUERY_LENGTH = 2;
+
+/* -------------------------------------------------------------------------- */
+/* Eye-care filters                                                           */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * CSS `filter` 值。只作用在 PDF 位图上：
+ * - `dark-invert`：先整体反相把白纸压成深色，再用 180° 色相旋转把图片/示意图的颜色
+ *   拧回原色（经典 PDF Expert / MarginNote 夜间阅读配方）。
+ * - `sepia`：轻微褐化 + 略降对比，长时间阅读不刺眼。
+ * - `high-contrast`：只提对比，不动色相，适合投影/强光环境。
+ */
+const CANVAS_FILTER_CSS: Record<PdfCanvasFilter, string> = {
+  none: 'none',
+  'dark-invert': 'invert(0.92) hue-rotate(180deg) brightness(0.96)',
+  sepia: 'sepia(0.32) contrast(0.96) brightness(0.98)',
+  'high-contrast': 'contrast(1.18)',
+};
+
+/** 页面纸底色：滤镜把位图翻黑后，圆角边缘不能漏出白底 */
+const CANVAS_FILTER_BACKDROP: Record<PdfCanvasFilter, string> = {
+  none: 'bg-white',
+  'dark-invert': 'bg-slate-900',
+  sepia: 'bg-[#f7f1e3]',
+  'high-contrast': 'bg-white',
+};
+
+/** 页脚状态栏用的短标签 */
+const FILTER_LABELS: Record<PdfCanvasFilter, string> = {
+  none: '原色',
+  'dark-invert': '夜间反色',
+  sepia: '护眼褐',
+  'high-contrast': '高对比',
+};
+
+function resolveCanvasFilter(value: PdfCanvasFilter | undefined): PdfCanvasFilter {
+  return value && value in CANVAS_FILTER_CSS ? value : 'none';
+}
+
+/* -------------------------------------------------------------------------- */
+/* Rotation                                                                   */
+/* -------------------------------------------------------------------------- */
+
+export type PdfPageRotation = 0 | 90 | 180 | 270;
+
+/** 任意输入吸附到最近的 90° 倍数，非法值回落 0 */
+function resolveRotation(value: number | undefined): PdfPageRotation {
+  if (typeof value !== 'number' || !Number.isFinite(value)) return 0;
+  const snapped = ((Math.round(value / 90) * 90) % 360 + 360) % 360;
+  return snapped === 90 || snapped === 180 || snapped === 270 ? snapped : 0;
+}
+
+function isQuarterTurn(rotation: PdfPageRotation): boolean {
+  return rotation === 90 || rotation === 270;
+}
 
 /* -------------------------------------------------------------------------- */
 /* Geometry helpers (pure)                                                    */
@@ -149,6 +233,78 @@ function percentRect(rect: NormalizedRect): {
     top: `${rect.y * 100}%`,
     width: `${Math.max(rect.width, 0) * 100}%`,
     height: `${Math.max(rect.height, 0) * 100}%`,
+  };
+}
+
+/**
+ * 旋转后的页面度量。页面帧绕自身中心旋转，因此中心点在各旋转角下保持不变，
+ * 只需额外记录「未旋转」时的像素宽高即可把屏幕坐标反解回 `[0, 1]` 页面空间。
+ */
+interface PageGeometry {
+  centerX: number;
+  centerY: number;
+  /** 未旋转时的页面像素宽度 */
+  pageWidth: number;
+  /** 未旋转时的页面像素高度 */
+  pageHeight: number;
+  cos: number;
+  sin: number;
+}
+
+function measurePageGeometry(
+  layer: HTMLElement,
+  rotation: PdfPageRotation,
+): PageGeometry | null {
+  const bounds = layer.getBoundingClientRect();
+  if (bounds.width <= 0 || bounds.height <= 0) return null;
+
+  const quarter = isQuarterTurn(rotation);
+  const radians = (rotation * Math.PI) / 180;
+  return {
+    centerX: bounds.left + bounds.width / 2,
+    centerY: bounds.top + bounds.height / 2,
+    // 90° / 270° 时元素的外接盒宽高互换
+    pageWidth: quarter ? bounds.height : bounds.width,
+    pageHeight: quarter ? bounds.width : bounds.height,
+    cos: Math.cos(radians),
+    sin: Math.sin(radians),
+  };
+}
+
+/** 屏幕坐标 → 页面归一化坐标（旋转已反解） */
+function screenToPagePoint(
+  geometry: PageGeometry,
+  clientX: number,
+  clientY: number,
+): { x: number; y: number } {
+  const dx = clientX - geometry.centerX;
+  const dy = clientY - geometry.centerY;
+  // 逆旋转：把屏幕偏移旋转回页面自身的坐标系
+  const localX = dx * geometry.cos + dy * geometry.sin;
+  const localY = -dx * geometry.sin + dy * geometry.cos;
+  return {
+    x: clamp01(0.5 + localX / geometry.pageWidth),
+    y: clamp01(0.5 + localY / geometry.pageHeight),
+  };
+}
+
+/** 屏幕矩形（选区 client rect）→ 页面归一化矩形（旋转已反解，取四角外接盒） */
+function screenRectToPageRect(geometry: PageGeometry, rect: DOMRect): NormalizedRect | null {
+  const corners = [
+    screenToPagePoint(geometry, rect.left, rect.top),
+    screenToPagePoint(geometry, rect.right, rect.top),
+    screenToPagePoint(geometry, rect.right, rect.bottom),
+    screenToPagePoint(geometry, rect.left, rect.bottom),
+  ];
+  const xs = corners.map((corner) => corner.x);
+  const ys = corners.map((corner) => corner.y);
+  const left = Math.min(...xs);
+  const top = Math.min(...ys);
+  return {
+    x: left,
+    y: top,
+    width: Math.max(0, Math.max(...xs) - left),
+    height: Math.max(0, Math.max(...ys) - top),
   };
 }
 
@@ -236,6 +392,9 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
     onSelectAnnotation,
     onSelectParagraph,
     onTranslateParagraph,
+    canvasFilter,
+    rotation,
+    highlightQuery,
   } = props;
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
@@ -257,6 +416,28 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
   const isDrawTool = activeTool === 'area' || activeTool === 'note';
   const isTextTool =
     activeTool === 'select' || activeTool === 'highlight' || activeTool === 'underline';
+
+  /* --------------------------- display modifiers -------------------------- */
+
+  const activeFilter = resolveCanvasFilter(canvasFilter);
+  const filterCss = CANVAS_FILTER_CSS[activeFilter];
+  const filterBackdropClass = CANVAS_FILTER_BACKDROP[activeFilter];
+  const pageRotation = resolveRotation(rotation);
+  const quarterTurn = isQuarterTurn(pageRotation);
+
+  /** 裁剪后的查询串；长度不足 2 时视为未开启搜索高亮 */
+  const normalizedHighlight = (highlightQuery ?? '').trim().toLowerCase();
+  const isHighlightActive = normalizedHighlight.length >= MIN_HIGHLIGHT_QUERY_LENGTH;
+
+  /** 命中搜索的文本层下标集合；未开启时为 null，避免每次渲染都做一次全量小写化 */
+  const highlightHits = useMemo(() => {
+    if (!isHighlightActive) return null;
+    const hits = new Set<number>();
+    textItems.forEach((item, index) => {
+      if (item.str.toLowerCase().includes(normalizedHighlight)) hits.add(index);
+    });
+    return hits;
+  }, [isHighlightActive, normalizedHighlight, textItems]);
 
   /* ------------------------------ page bitmap ----------------------------- */
 
@@ -386,26 +567,17 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
       return;
     }
 
-    const layerBounds = layer.getBoundingClientRect();
-    if (layerBounds.width <= 0 || layerBounds.height <= 0) return;
+    const geometry = measurePageGeometry(layer, pageRotation);
+    if (!geometry) return;
 
     const clientRects = Array.from(range.getClientRects());
     const rects: NormalizedRect[] = [];
     const seen = new Set<string>();
 
     for (const clientRect of clientRects) {
-      const width = clientRect.width / layerBounds.width;
-      const height = clientRect.height / layerBounds.height;
-      if (width <= 0 || height <= 0.0008) continue;
-
-      const rect: NormalizedRect = {
-        x: clamp01((clientRect.left - layerBounds.left) / layerBounds.width),
-        y: clamp01((clientRect.top - layerBounds.top) / layerBounds.height),
-        width: Math.min(width, 1),
-        height: Math.min(height, 1),
-      };
-      if (rect.x + rect.width > 1) rect.width = Math.max(0, 1 - rect.x);
-      if (rect.y + rect.height > 1) rect.height = Math.max(0, 1 - rect.y);
+      if (clientRect.width <= 0) continue;
+      const rect = screenRectToPageRect(geometry, clientRect);
+      if (!rect || rect.width <= 0 || rect.height <= 0.0008) continue;
 
       const key = `${rect.x.toFixed(4)}:${rect.y.toFixed(4)}:${rect.width.toFixed(4)}:${rect.height.toFixed(4)}`;
       if (seen.has(key)) continue;
@@ -419,18 +591,13 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
     }
 
     const anchorRect = clientRects[0];
-    const anchorX = anchorRect
-      ? anchorRect.left + anchorRect.width / 2
-      : layerBounds.left + layerBounds.width / 2;
-    const anchorY = anchorRect ? anchorRect.top : layerBounds.top;
+    const anchorX = anchorRect ? anchorRect.left + anchorRect.width / 2 : geometry.centerX;
+    const anchorY = anchorRect ? anchorRect.top : geometry.centerY;
+    const anchorPoint = screenToPagePoint(geometry, anchorX, anchorY);
 
     const hitParagraph =
       findParagraphByOverlap(paragraphs, rects) ??
-      findParagraphAtPoint(
-        paragraphs,
-        (anchorX - layerBounds.left) / layerBounds.width,
-        (anchorY - layerBounds.top) / layerBounds.height,
-      );
+      findParagraphAtPoint(paragraphs, anchorPoint.x, anchorPoint.y);
 
     const contextText = hitParagraph
       ? hitParagraph.text.replace(/\s+/g, ' ').trim()
@@ -444,7 +611,7 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
       anchorX,
       anchorY,
     });
-  }, [pageNumber, paragraphs, pageText, reportSelection]);
+  }, [pageNumber, pageRotation, paragraphs, pageText, reportSelection]);
 
   useEffect(() => {
     let frame = 0;
@@ -465,19 +632,19 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
 
   /* --------------------------- click / hover hits -------------------------- */
 
+  /**
+   * 屏幕坐标 → 页面归一化坐标。旋转页面时按逆旋转矩阵反解，
+   * 因此 0/90/180/270 四种角度下点选、框选、批注命中都落在正确位置。
+   */
   const pointFromEvent = useCallback(
-    (clientX: number, clientY: number): { x: number; y: number; bounds: DOMRect } | null => {
+    (clientX: number, clientY: number): { x: number; y: number } | null => {
       const layer = textLayerRef.current ?? drawLayerRef.current;
       if (!layer) return null;
-      const bounds = layer.getBoundingClientRect();
-      if (bounds.width <= 0 || bounds.height <= 0) return null;
-      return {
-        x: clamp01((clientX - bounds.left) / bounds.width),
-        y: clamp01((clientY - bounds.top) / bounds.height),
-        bounds,
-      };
+      const geometry = measurePageGeometry(layer, pageRotation);
+      if (!geometry) return null;
+      return screenToPagePoint(geometry, clientX, clientY);
     },
-    [],
+    [pageRotation],
   );
 
   const handleClick = useCallback(
@@ -650,253 +817,297 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
   const canvasWidth = pageSize ? pageSize.width : 0;
   const canvasHeight = pageSize ? pageSize.height : 0;
 
+  /** 旋转后页面的外接盒：90°/270° 时宽高互换，外层占位不塌陷也不跳动 */
+  const frameWidth = quarterTurn ? canvasHeight : canvasWidth;
+  const frameHeight = quarterTurn ? canvasWidth : canvasHeight;
+
+  /** 页面帧绕自身中心旋转：中心点不变，因此外接盒居中即可精确贴合 */
+  const pageFrameStyle: CSSProperties | undefined = pageSize
+    ? {
+        width: canvasWidth,
+        height: canvasHeight,
+        transform: `translate(-50%, -50%) rotate(${pageRotation}deg)`,
+      }
+    : undefined;
+
   return (
     <div className="flex w-full justify-center">
       <div className="relative">
         <div
-          className="relative overflow-hidden rounded-md bg-white shadow-[0_1px_2px_rgba(15,23,42,0.10),0_12px_28px_-12px_rgba(15,23,42,0.35)] ring-1 ring-slate-900/10 dark:ring-slate-100/10"
-          style={pageSize ? { width: canvasWidth, height: canvasHeight } : undefined}
-          onPointerMove={handlePointerMove}
-          onPointerLeave={handlePointerLeave}
+          className="relative"
+          style={pageSize ? { width: frameWidth, height: frameHeight } : undefined}
         >
-          <canvas ref={canvasRef} className="absolute inset-0 block h-full w-full" />
-
-          {!pageSize && !renderError ? (
-            <div className="absolute inset-0 flex min-h-[320px] min-w-[240px] animate-pulse items-center justify-center bg-slate-100 dark:bg-slate-800">
-              <span className="text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
-                渲染第 {pageNumber} 页…
-              </span>
-            </div>
-          ) : null}
-
-          {/* 5 — paragraph hover / selection ring (visual only) */}
-          <div className="pointer-events-none absolute inset-0 z-[5]">
-            {paragraphs.map((paragraph) => {
-              const isHovered = paragraph.id === hoveredParagraphId;
-              const isSelected = paragraph.id === selectedParagraphId;
-              if (!isHovered && !isSelected) return null;
-              return (
-                <div
-                  key={`para-ring-${paragraph.id}`}
-                  className={[
-                    'absolute rounded-[3px] transition-colors duration-150',
-                    isSelected
-                      ? 'bg-sky-400/10 ring-1 ring-sky-500/60'
-                      : 'bg-sky-400/[0.06] ring-1 ring-sky-400/30',
-                  ].join(' ')}
-                  style={percentRect(paragraph.bbox)}
-                />
-              );
-            })}
-          </div>
-
-          {/* 10 — annotation fills, kept under the glyphs */}
-          <div className="pointer-events-none absolute inset-0 z-10">
-            {annotations.map((annotation) => {
-              const style = COLOR_STYLES[annotation.color];
-              return annotation.rects.map((rect, index) => {
-                if (annotation.type === 'highlight') {
-                  return (
-                    <div
-                      key={`${annotation.id}-hl-${index}`}
-                      className={`absolute rounded-[2px] mix-blend-multiply ${style.fill}`}
-                      style={percentRect(rect)}
-                    />
-                  );
-                }
-                if (annotation.type === 'underline') {
-                  return (
-                    <div
-                      key={`${annotation.id}-ul-${index}`}
-                      className={`absolute ${style.rule}`}
-                      style={{
-                        left: `${rect.x * 100}%`,
-                        width: `${rect.width * 100}%`,
-                        top: `${(rect.y + rect.height) * 100}%`,
-                        height: '2px',
-                        transform: 'translateY(-1px)',
-                      }}
-                    />
-                  );
-                }
-                if (annotation.type === 'strikethrough') {
-                  return (
-                    <div
-                      key={`${annotation.id}-st-${index}`}
-                      className={`absolute ${style.rule}`}
-                      style={{
-                        left: `${rect.x * 100}%`,
-                        width: `${rect.width * 100}%`,
-                        top: `${(rect.y + rect.height / 2) * 100}%`,
-                        height: '1.5px',
-                        transform: 'translateY(-50%)',
-                      }}
-                    />
-                  );
-                }
-                return null;
-              });
-            })}
-          </div>
-
-          {/* 20 — transparent selectable text layer */}
           <div
-            ref={textLayerRef}
             className={[
-              'absolute inset-0 z-20 select-text',
-              isTextTool ? 'pointer-events-auto cursor-text' : 'pointer-events-none',
+              'overflow-hidden rounded-md shadow-[0_1px_2px_rgba(15,23,42,0.10),0_12px_28px_-12px_rgba(15,23,42,0.35)] ring-1 ring-slate-900/10 dark:ring-slate-100/10',
+              pageSize ? 'absolute left-1/2 top-1/2' : 'relative min-h-[320px] min-w-[240px]',
+              filterBackdropClass,
             ].join(' ')}
-            style={{ touchAction: isDrawTool ? 'none' : 'auto' }}
-            onClick={handleClick}
-            onDoubleClick={handleDoubleClick}
+            style={pageFrameStyle}
+            onPointerMove={handlePointerMove}
+            onPointerLeave={handlePointerLeave}
           >
-            {textItems.map((item, index) => (
-              <span
-                key={`txt-${index}-${item.x.toFixed(4)}-${item.y.toFixed(4)}`}
-                className="absolute overflow-hidden whitespace-pre text-transparent selection:bg-sky-400/50"
-                style={{
-                  left: `${item.x * 100}%`,
-                  top: `${item.y * 100}%`,
-                  width: `${Math.max(item.width, 0.004) * 100}%`,
-                  height: `${Math.max(item.height, 0.004) * 100}%`,
-                  fontSize: `${Math.max(4, item.fontSize * (canvasHeight || 1))}px`,
-                  lineHeight: 1,
-                }}
-              >
-                {item.str}
-              </span>
-            ))}
-          </div>
-
-          {/* 30 — area boxes, note pins, translated paragraph cards */}
-          <div className="pointer-events-none absolute inset-0 z-30">
-            {annotations.map((annotation) => {
-              const style = COLOR_STYLES[annotation.color];
-              return annotation.rects.map((rect, index) => {
-                if (annotation.type === 'area') {
-                  return (
-                    <div
-                      key={`${annotation.id}-area-${index}`}
-                      className={`absolute rounded-[3px] border-2 border-dashed ${style.border}`}
-                      style={percentRect(rect)}
-                    />
-                  );
-                }
-                if (annotation.type === 'note') {
-                  return (
-                    <button
-                      key={`${annotation.id}-note-${index}`}
-                      type="button"
-                      title={annotation.comment || '便签'}
-                      aria-label={annotation.comment || '便签'}
-                      onClick={(event) => {
-                        event.stopPropagation();
-                        onSelectAnnotation(annotation);
-                      }}
-                      className={`pointer-events-auto absolute flex items-center justify-center rounded-full shadow-md ring-1 ring-black/10 transition-transform hover:scale-110 ${style.pin}`}
-                      style={{
-                        left: `${rect.x * 100}%`,
-                        top: `${rect.y * 100}%`,
-                        width: 22,
-                        height: 22,
-                        transform: 'translate(-4px, -4px)',
-                      }}
-                    >
-                      <StickyNote className="h-3 w-3" aria-hidden="true" />
-                    </button>
-                  );
-                }
-                return null;
-              });
-            })}
-
-            {visibleTranslations.map(({ paragraph, result }) => {
-              const width = Math.min(Math.max(paragraph.bbox.width, 0.34), 0.98);
-              const left = clamp(paragraph.bbox.x, 0, 0.98 - width);
-              const below = paragraph.bbox.y + paragraph.bbox.height;
-              // 页面下方留给卡片的空间不够时，改为覆盖在段落上，避免被裁切。
-              const placeBelow = below <= 0.62;
-              const top = placeBelow
-                ? clamp(below, 0, 0.98)
-                : clamp(paragraph.bbox.y, 0, 0.98);
-              return (
-                <div
-                  key={`tr-${paragraph.id}`}
-                  className="pointer-events-auto absolute max-h-[45%] overflow-auto rounded-md border border-sky-300/60 bg-white/95 p-2 text-[11px] leading-snug text-slate-700 shadow-lg ring-1 ring-sky-500/10 backdrop-blur-sm dark:border-sky-700/60 dark:bg-slate-900/95 dark:text-slate-200"
-                  style={{
-                    left: `${left * 100}%`,
-                    top: `${top * 100}%`,
-                    width: `${width * 100}%`,
-                    transform: placeBelow ? 'translateY(3px)' : 'none',
-                  }}
-                  onClick={(event) => {
-                    event.stopPropagation();
-                    onSelectParagraph(paragraph);
-                  }}
-                >
-                  <div className="mb-1 flex items-center justify-between gap-2">
-                    <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">
-                      {paragraph.kind} · 译
-                    </span>
-                    <span
-                      className={`shrink-0 rounded-full px-1.5 py-px text-[9px] font-semibold ring-1 ${qaBadgeClasses(result.qa)}`}
-                    >
-                      QA {result.qa.score}
-                    </span>
-                  </div>
-                  <p className="whitespace-pre-wrap">{result.translatedText}</p>
-                  {result.notes ? (
-                    <p className="mt-1 text-[10px] italic text-slate-500 dark:text-slate-400">
-                      {result.notes}
-                    </p>
-                  ) : null}
-                </div>
-              );
-            })}
-          </div>
-
-          {/* 30 — translate affordance on the hovered paragraph */}
-          {hoveredParagraphId ? (
-            <HoverTranslateButton
-              paragraph={paragraphs.find((item) => item.id === hoveredParagraphId) ?? null}
-              onTranslate={onTranslateParagraph}
+            <canvas
+              ref={canvasRef}
+              className="absolute inset-0 block h-full w-full"
+              style={filterCss === 'none' ? undefined : { filter: filterCss }}
             />
-          ) : null}
 
-          {/* 40 — live drag preview */}
-          {draftRect ? (
-            <div
-              className="pointer-events-none absolute z-40 rounded-[3px] border-2 border-dashed border-indigo-500 bg-indigo-400/15"
-              style={percentRect(draftRect)}
-            />
-          ) : null}
+            {!pageSize && !renderError ? (
+              <div className="absolute inset-0 flex min-h-[320px] min-w-[240px] animate-pulse items-center justify-center bg-slate-100 dark:bg-slate-800">
+                <span className="text-xs font-medium tracking-wide text-slate-500 dark:text-slate-400">
+                  渲染第 {pageNumber} 页…
+                </span>
+              </div>
+            ) : null}
 
-          {/* 50 — drawing surface */}
-          {isDrawTool ? (
-            <div
-              ref={drawLayerRef}
-              className={[
-                'absolute inset-0 z-50',
-                activeTool === 'area' ? 'cursor-crosshair' : 'cursor-copy',
-              ].join(' ')}
-              style={{ touchAction: 'none' }}
-              onPointerDown={handleDrawStart}
-              onPointerMove={handleDrawMove}
-              onPointerUp={finishDrag}
-              onPointerCancel={finishDrag}
-            />
-          ) : null}
-
-          {renderError ? (
-            <div className="absolute inset-0 z-[60] flex items-center justify-center bg-rose-50/90 p-4 text-center dark:bg-rose-950/80">
-              <p className="text-xs font-medium text-rose-700 dark:text-rose-300">{renderError}</p>
+            {/* 5 — paragraph hover / selection ring (visual only) */}
+            <div className="pointer-events-none absolute inset-0 z-[5]">
+              {paragraphs.map((paragraph) => {
+                const isHovered = paragraph.id === hoveredParagraphId;
+                const isSelected = paragraph.id === selectedParagraphId;
+                if (!isHovered && !isSelected) return null;
+                return (
+                  <div
+                    key={`para-ring-${paragraph.id}`}
+                    className={[
+                      'absolute rounded-[3px] transition-colors duration-150',
+                      isSelected
+                        ? 'bg-sky-400/10 ring-1 ring-sky-500/60'
+                        : 'bg-sky-400/[0.06] ring-1 ring-sky-400/30',
+                    ].join(' ')}
+                    style={percentRect(paragraph.bbox)}
+                  />
+                );
+              })}
             </div>
-          ) : null}
+
+            {/* 10 — annotation fills, kept under the glyphs */}
+            <div className="pointer-events-none absolute inset-0 z-10">
+              {annotations.map((annotation) => {
+                const style = COLOR_STYLES[annotation.color];
+                return annotation.rects.map((rect, index) => {
+                  if (annotation.type === 'highlight') {
+                    return (
+                      <div
+                        key={`${annotation.id}-hl-${index}`}
+                        className={`absolute rounded-[2px] mix-blend-multiply ${style.fill}`}
+                        style={percentRect(rect)}
+                      />
+                    );
+                  }
+                  if (annotation.type === 'underline') {
+                    return (
+                      <div
+                        key={`${annotation.id}-ul-${index}`}
+                        className={`absolute ${style.rule}`}
+                        style={{
+                          left: `${rect.x * 100}%`,
+                          width: `${rect.width * 100}%`,
+                          top: `${(rect.y + rect.height) * 100}%`,
+                          height: '2px',
+                          transform: 'translateY(-1px)',
+                        }}
+                      />
+                    );
+                  }
+                  if (annotation.type === 'strikethrough') {
+                    return (
+                      <div
+                        key={`${annotation.id}-st-${index}`}
+                        className={`absolute ${style.rule}`}
+                        style={{
+                          left: `${rect.x * 100}%`,
+                          width: `${rect.width * 100}%`,
+                          top: `${(rect.y + rect.height / 2) * 100}%`,
+                          height: '1.5px',
+                          transform: 'translateY(-50%)',
+                        }}
+                      />
+                    );
+                  }
+                  return null;
+                });
+              })}
+            </div>
+
+            {/* 20 — transparent selectable text layer */}
+            <div
+              ref={textLayerRef}
+              className={[
+                'absolute inset-0 z-20 select-text',
+                isTextTool ? 'pointer-events-auto cursor-text' : 'pointer-events-none',
+              ].join(' ')}
+              style={{ touchAction: isDrawTool ? 'none' : 'auto' }}
+              onClick={handleClick}
+              onDoubleClick={handleDoubleClick}
+            >
+              {textItems.map((item, index) => {
+                const isHit = highlightHits?.has(index) ?? false;
+                return (
+                  <span
+                    key={`txt-${index}-${item.x.toFixed(4)}-${item.y.toFixed(4)}`}
+                    data-search-hit={isHit || undefined}
+                    className={[
+                      'absolute overflow-hidden whitespace-pre text-transparent selection:bg-sky-400/50',
+                      // 搜索命中：琥珀色半透明底 + 细环，Ctrl+F 之后再也不用满页找
+                      isHit ? 'rounded-xs bg-amber-400/35 ring-1 ring-amber-500/50' : '',
+                    ].join(' ')}
+                    style={{
+                      left: `${item.x * 100}%`,
+                      top: `${item.y * 100}%`,
+                      width: `${Math.max(item.width, 0.004) * 100}%`,
+                      height: `${Math.max(item.height, 0.004) * 100}%`,
+                      fontSize: `${Math.max(4, item.fontSize * (canvasHeight || 1))}px`,
+                      lineHeight: 1,
+                    }}
+                  >
+                    {item.str}
+                  </span>
+                );
+              })}
+            </div>
+
+            {/* 30 — area boxes, note pins, translated paragraph cards */}
+            <div className="pointer-events-none absolute inset-0 z-30">
+              {annotations.map((annotation) => {
+                const style = COLOR_STYLES[annotation.color];
+                return annotation.rects.map((rect, index) => {
+                  if (annotation.type === 'area') {
+                    return (
+                      <div
+                        key={`${annotation.id}-area-${index}`}
+                        className={`absolute rounded-[3px] border-2 border-dashed ${style.border}`}
+                        style={percentRect(rect)}
+                      />
+                    );
+                  }
+                  if (annotation.type === 'note') {
+                    return (
+                      <button
+                        key={`${annotation.id}-note-${index}`}
+                        type="button"
+                        title={annotation.comment || '便签'}
+                        aria-label={annotation.comment || '便签'}
+                        onClick={(event) => {
+                          event.stopPropagation();
+                          onSelectAnnotation(annotation);
+                        }}
+                        className={`pointer-events-auto absolute flex items-center justify-center rounded-full shadow-md ring-1 ring-black/10 transition-transform hover:scale-110 ${style.pin}`}
+                        style={{
+                          left: `${rect.x * 100}%`,
+                          top: `${rect.y * 100}%`,
+                          width: 22,
+                          height: 22,
+                          transform: 'translate(-4px, -4px)',
+                        }}
+                      >
+                        <StickyNote className="h-3 w-3" aria-hidden="true" />
+                      </button>
+                    );
+                  }
+                  return null;
+                });
+              })}
+
+              {visibleTranslations.map(({ paragraph, result }) => {
+                const width = Math.min(Math.max(paragraph.bbox.width, 0.34), 0.98);
+                const left = clamp(paragraph.bbox.x, 0, 0.98 - width);
+                const below = paragraph.bbox.y + paragraph.bbox.height;
+                // 页面下方留给卡片的空间不够时，改为覆盖在段落上，避免被裁切。
+                const placeBelow = below <= 0.62;
+                const top = placeBelow
+                  ? clamp(below, 0, 0.98)
+                  : clamp(paragraph.bbox.y, 0, 0.98);
+                return (
+                  <div
+                    key={`tr-${paragraph.id}`}
+                    className="pointer-events-auto absolute max-h-[45%] overflow-auto rounded-md border border-sky-300/60 bg-white/95 p-2 text-[11px] leading-snug text-slate-700 shadow-lg ring-1 ring-sky-500/10 backdrop-blur-sm dark:border-sky-700/60 dark:bg-slate-900/95 dark:text-slate-200"
+                    style={{
+                      left: `${left * 100}%`,
+                      top: `${top * 100}%`,
+                      width: `${width * 100}%`,
+                      transform: placeBelow ? 'translateY(3px)' : 'none',
+                    }}
+                    onClick={(event) => {
+                      event.stopPropagation();
+                      onSelectParagraph(paragraph);
+                    }}
+                  >
+                    <div className="mb-1 flex items-center justify-between gap-2">
+                      <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">
+                        {paragraph.kind} · 译
+                      </span>
+                      <span
+                        className={`shrink-0 rounded-full px-1.5 py-px text-[9px] font-semibold ring-1 ${qaBadgeClasses(result.qa)}`}
+                      >
+                        QA {result.qa.score}
+                      </span>
+                    </div>
+                    <p className="whitespace-pre-wrap">{result.translatedText}</p>
+                    {result.notes ? (
+                      <p className="mt-1 text-[10px] italic text-slate-500 dark:text-slate-400">
+                        {result.notes}
+                      </p>
+                    ) : null}
+                  </div>
+                );
+              })}
+            </div>
+
+            {/* 30 — translate affordance on the hovered paragraph */}
+            {hoveredParagraphId ? (
+              <HoverTranslateButton
+                paragraph={paragraphs.find((item) => item.id === hoveredParagraphId) ?? null}
+                onTranslate={onTranslateParagraph}
+              />
+            ) : null}
+
+            {/* 40 — live drag preview */}
+            {draftRect ? (
+              <div
+                className="pointer-events-none absolute z-40 rounded-[3px] border-2 border-dashed border-indigo-500 bg-indigo-400/15"
+                style={percentRect(draftRect)}
+              />
+            ) : null}
+
+            {/* 50 — drawing surface */}
+            {isDrawTool ? (
+              <div
+                ref={drawLayerRef}
+                className={[
+                  'absolute inset-0 z-50',
+                  activeTool === 'area' ? 'cursor-crosshair' : 'cursor-copy',
+                ].join(' ')}
+                style={{ touchAction: 'none' }}
+                onPointerDown={handleDrawStart}
+                onPointerMove={handleDrawMove}
+                onPointerUp={finishDrag}
+                onPointerCancel={finishDrag}
+              />
+            ) : null}
+
+            {renderError ? (
+              <div className="absolute inset-0 z-[60] flex items-center justify-center bg-rose-50/90 p-4 text-center dark:bg-rose-950/80">
+                <p className="text-xs font-medium text-rose-700 dark:text-rose-300">{renderError}</p>
+              </div>
+            ) : null}
+          </div>
         </div>
 
         <div className="mt-1 flex items-center justify-between px-0.5 text-[10px] text-slate-400 dark:text-slate-500">
           <span>第 {pageNumber} 页</span>
           <span className="flex items-center gap-2">
+            {isHighlightActive ? (
+              <span className="flex items-center gap-1 text-amber-600 dark:text-amber-400">
+                <Highlighter className="h-2.5 w-2.5" aria-hidden="true" />
+                {highlightHits && highlightHits.size > 0
+                  ? `${highlightHits.size} 处命中`
+                  : '本页无命中'}
+              </span>
+            ) : null}
+            {pageRotation !== 0 ? <span>旋转 {pageRotation}°</span> : null}
+            {activeFilter !== 'none' ? <span>{FILTER_LABELS[activeFilter]}</span> : null}
             {textLayerError ? (
               <span className="text-amber-600 dark:text-amber-400">文本层不可选</span>
             ) : null}

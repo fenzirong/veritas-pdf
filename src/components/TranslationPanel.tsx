@@ -1,10 +1,12 @@
 /**
  * VeritasPDF — 严谨翻译右栏
  *
- * 三个 Tab：
- *  1. 段落翻译：逐段查看原文 / 译文 / 质检结论，单段翻译或带 QA 反馈的严谨重译。
+ * 四个 Tab：
+ *  1. 段落翻译：逐段查看原文 / 译文 / 质检结论，单段翻译、带 QA 反馈的严谨重译，
+ *     以及「双风格对照」——同段同时跑严谨直译与学术润色，A/B 并排打分对比。
  *  2. 全篇翻译：启动 / 暂停 / 恢复 / 取消长任务，进度与统计，双语预览与导出。
- *  3. 严谨校验：全局质检汇总，按问题码定位到具体段落并一键跳转重译。
+ *  3. AI精读：结构化精读速览 + 可溯源问答（每条结论都带 [P<n>] 页码引用）。
+ *  4. 严谨校验：全局质检汇总，按问题码定位到具体段落并一键跳转重译。
  *
  * 受控组件：任务编排、缓存与持久化都在上层（App / hooks）完成，这里只负责渲染与回调派发。
  * 配色全部走 index.css 的 --vp-* 设计令牌，因此 dark / light / sepia 三套主题自动跟随；
@@ -16,6 +18,7 @@ import type { CSSProperties, KeyboardEvent, ReactNode } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
+  ArrowLeftRight,
   ArrowRight,
   Check,
   ChevronDown,
@@ -29,18 +32,24 @@ import {
   Play,
   RotateCcw,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react';
 import type {
+  DocumentQAMessage,
+  DualTranslationComparison,
   ExtractedParagraph,
   FullDocJobStatus,
   FullDocTranslationProgress,
+  PaperDigest,
   ParagraphKind,
   ParagraphTranslationResult,
   QAIssue,
   RightPanelTab,
+  TranslationConfig,
   TranslationQAReport,
 } from '../types';
+import { PaperAssistantPanel } from './PaperAssistantPanel';
 
 /* -------------------------------------------------------------------------- */
 /* Props                                                                       */
@@ -80,6 +89,21 @@ export interface TranslationPanelProps {
   onExportBilingualHtml: () => void;
 
   onJumpToPage: (pageNumber: number) => void;
+
+  /* ---- AI 精读（可选，缺省时该 Tab 显示配置提示） ---- */
+  config?: TranslationConfig;
+  digest?: PaperDigest | null;
+  onDigestChange?: (digest: PaperDigest | null) => void;
+  qaMessages?: DocumentQAMessage[];
+  onQaMessagesChange?: (messages: DocumentQAMessage[]) => void;
+  onExportStudyNote?: () => void;
+
+  /* ---- 双风格对照（可选） ---- */
+  /** paragraphId -> 严谨直译 / 学术润色 的 A/B 结果 */
+  comparisons?: Map<string, DualTranslationComparison>;
+  /** 正在生成对照的段落 id */
+  comparingIds?: Set<string>;
+  onCompareParagraph?: (p: ExtractedParagraph) => void;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -124,6 +148,14 @@ const EMPTY_PROGRESS: FullDocTranslationProgress = {
   startedAt: null,
 };
 
+/** 可选 props 的稳定空值：避免每次渲染新建引用，破坏 memo / effect 依赖 */
+const EMPTY_QA_MESSAGES: readonly DocumentQAMessage[] = [];
+const EMPTY_COMPARISONS = new Map<string, DualTranslationComparison>();
+const EMPTY_ID_SET = new Set<string>();
+const noop = (): void => {};
+const noopDigestChange = noop;
+const noopMessagesChange = noop;
+
 const KIND_LABEL: Record<ParagraphKind, string> = {
   heading: '标题',
   body: '正文',
@@ -163,6 +195,7 @@ const STATUS_TONE: Record<FullDocJobStatus, Tone> = {
 const TABS: ReadonlyArray<{ id: RightPanelTab; label: string; icon: ReactNode }> = [
   { id: 'paragraph', label: '段落翻译', icon: <Languages className="size-3.5" aria-hidden /> },
   { id: 'fulldoc', label: '全篇翻译', icon: <FileText className="size-3.5" aria-hidden /> },
+  { id: 'assistant', label: 'AI精读', icon: <Sparkles className="size-3.5" aria-hidden /> },
   { id: 'qa', label: '严谨校验', icon: <ShieldCheck className="size-3.5" aria-hidden /> },
 ];
 
@@ -371,6 +404,142 @@ function ActionButton({
 }
 
 /* -------------------------------------------------------------------------- */
+/* AI 精读：未注入配置时的降级态                                                */
+/* -------------------------------------------------------------------------- */
+
+function AssistantUnavailable() {
+  return (
+    <div
+      id="translation-panel-assistant"
+      role="tabpanel"
+      aria-labelledby="translation-tab-assistant"
+      className="flex min-h-0 flex-1 flex-col"
+    >
+      <div className="mt-10 flex flex-col items-center gap-2 px-5 text-center">
+        <Sparkles className="size-7" style={{ color: 'var(--vp-accent)', opacity: 0.65 }} aria-hidden />
+        <p className="text-xs" style={{ color: 'var(--vp-text-soft)' }}>
+          AI 精读尚未接入翻译配置。
+        </p>
+        <p className="vp-text-muted text-[11px] leading-relaxed">
+          打开设置面板填入模型与 API Key 后，这里会生成结构化精读速览（研究问题 / 方法 / 贡献 /
+          量化发现 / 局限），并支持带页码溯源的追问。
+        </p>
+      </div>
+    </div>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
+/* 双风格对照：A/B 卡片                                                        */
+/* -------------------------------------------------------------------------- */
+
+const COMPARE_VARIANT: ReadonlyArray<{
+  key: 'strictResult' | 'fluentResult';
+  label: string;
+  hint: string;
+  tone: Tone;
+}> = [
+  {
+    key: 'strictResult',
+    label: '严谨直译',
+    hint: '逐字忠实原文，术语锁定、占位符零漂移',
+    tone: 'accent',
+  },
+  {
+    key: 'fluentResult',
+    label: '学术润色',
+    hint: '中文语序重排，可读性优先，仍受术语表约束',
+    tone: 'ok',
+  },
+];
+
+function ComparisonPane({
+  variant,
+  result,
+}: {
+  variant: (typeof COMPARE_VARIANT)[number];
+  result: ParagraphTranslationResult;
+}) {
+  const tone = qaTone(result.qa);
+  return (
+    <div
+      className="flex min-w-0 flex-col rounded-lg border p-2"
+      style={{
+        borderColor: `color-mix(in srgb, var(${TONE_VAR[variant.tone]}) 30%, var(--vp-border))`,
+        background: `color-mix(in srgb, var(${TONE_VAR[variant.tone]}) 5%, var(--vp-surface-2))`,
+      }}
+    >
+      <div className="flex items-center gap-1">
+        <Badge tone={variant.tone}>{variant.label}</Badge>
+        <Badge
+          tone={tone}
+          className="vp-tabular ml-auto"
+          title={`${variant.label} · ${result.qa.passed ? '质检通过' : '需复核'} · 得分 ${result.qa.score}`}
+        >
+          {result.qa.passed ? (
+            <ShieldCheck className="size-3" aria-hidden />
+          ) : (
+            <AlertTriangle className="size-3" aria-hidden />
+          )}
+          {result.qa.score}
+        </Badge>
+      </div>
+      <p className="mt-1.5 text-[12.5px] leading-relaxed break-words whitespace-pre-wrap">
+        {result.translatedText}
+      </p>
+      <p className="vp-text-muted mt-1 text-[10px] leading-snug">{variant.hint}</p>
+    </div>
+  );
+}
+
+function ComparisonCard({ comparison }: { comparison: DualTranslationComparison }) {
+  const [expanded, setExpanded] = useState(false);
+  const strictScore = comparison.strictResult.qa.score;
+  const fluentScore = comparison.fluentResult.qa.score;
+  const delta = fluentScore - strictScore;
+
+  return (
+    <section
+      className="mt-2 rounded-lg border p-2"
+      style={{ borderColor: 'var(--vp-border)', background: 'var(--vp-bg-soft)' }}
+      aria-label="双风格对照结果"
+    >
+      <div className="flex flex-wrap items-center gap-1">
+        <ArrowLeftRight className="size-3.5" style={{ color: 'var(--vp-accent-text)' }} aria-hidden />
+        <span className="text-[11px] font-semibold">双风格对照</span>
+        <span className="vp-text-muted vp-tabular text-[10px]">
+          {delta === 0
+            ? '两版质检得分相同'
+            : delta > 0
+              ? `润色版 +${delta} 分`
+              : `直译版 +${Math.abs(delta)} 分`}
+        </span>
+        <button
+          type="button"
+          className="vp-btn vp-btn-ghost ml-auto h-5 px-1 text-[10px]"
+          onClick={(event) => {
+            event.stopPropagation();
+            setExpanded((value) => !value);
+          }}
+        >
+          {expanded ? '收起全文' : '展开全文'}
+          <ChevronDown
+            className={cx('size-3 transition-transform', expanded && 'rotate-180')}
+            aria-hidden
+          />
+        </button>
+      </div>
+
+      <div className={cx('mt-1.5 grid gap-1.5 sm:grid-cols-2', !expanded && 'max-h-40 overflow-hidden')}>
+        {COMPARE_VARIANT.map((variant) => (
+          <ComparisonPane key={variant.key} variant={variant} result={comparison[variant.key]} />
+        ))}
+      </div>
+    </section>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* 主组件                                                                       */
 /* -------------------------------------------------------------------------- */
 
@@ -396,6 +565,15 @@ export function TranslationPanel({
   onExportBilingualMarkdown,
   onExportBilingualHtml,
   onJumpToPage,
+  config,
+  digest,
+  onDigestChange,
+  qaMessages,
+  onQaMessagesChange,
+  onExportStudyNote,
+  comparisons,
+  comparingIds,
+  onCompareParagraph,
 }: TranslationPanelProps) {
   const progress = fullDocProgress ?? EMPTY_PROGRESS;
 
@@ -556,6 +734,9 @@ export function TranslationPanel({
             onTranslateParagraph={onTranslateParagraph}
             onRetranslateStrictly={onRetranslateStrictly}
             onTranslateCurrentPage={onTranslateCurrentPage}
+            comparisons={comparisons}
+            comparingIds={comparingIds}
+            onCompareParagraph={onCompareParagraph}
           />
         ) : null}
 
@@ -580,6 +761,26 @@ export function TranslationPanel({
             onJumpToPage={onJumpToPage}
             onSelectParagraph={onSelectParagraph}
           />
+        ) : null}
+
+        {activeTab === 'assistant' ? (
+          config ? (
+            <div id="translation-panel-assistant" role="tabpanel" aria-labelledby="translation-tab-assistant" className="flex min-h-0 flex-1 flex-col">
+              <PaperAssistantPanel
+                docTitle={docTitle}
+                paragraphs={allParagraphs}
+                config={config}
+                digest={digest ?? null}
+                onDigestChange={onDigestChange ?? noopDigestChange}
+                messages={qaMessages ? qaMessages.slice() : EMPTY_QA_MESSAGES.slice()}
+                onMessagesChange={onQaMessagesChange ?? noopMessagesChange}
+                onJumpToPage={onJumpToPage}
+                onExportStudyNote={onExportStudyNote ?? noop}
+              />
+            </div>
+          ) : (
+            <AssistantUnavailable />
+          )
         ) : null}
 
         {activeTab === 'qa' ? (
@@ -612,6 +813,9 @@ interface ParagraphTabProps {
   onTranslateParagraph: (p: ExtractedParagraph) => void;
   onRetranslateStrictly: (p: ExtractedParagraph, prev: ParagraphTranslationResult) => void;
   onTranslateCurrentPage: () => void;
+  comparisons?: Map<string, DualTranslationComparison>;
+  comparingIds?: Set<string>;
+  onCompareParagraph?: (p: ExtractedParagraph) => void;
 }
 
 function ParagraphTabView({
@@ -625,6 +829,9 @@ function ParagraphTabView({
   onTranslateParagraph,
   onRetranslateStrictly,
   onTranslateCurrentPage,
+  comparisons,
+  comparingIds,
+  onCompareParagraph,
 }: ParagraphTabProps) {
   const [expandedQa, setExpandedQa] = useState<Record<string, boolean>>({});
   const [expandedText, setExpandedText] = useState<Record<string, boolean>>({});
@@ -680,6 +887,8 @@ function ParagraphTabView({
               const qaExpanded = Boolean(expandedQa[paragraph.id]);
               const textExpanded = Boolean(expandedText[paragraph.id]);
               const needsStrictRetry = result ? hasBlockingIssues(result.qa) : false;
+              const comparison = (comparisons ?? EMPTY_COMPARISONS).get(paragraph.id);
+              const comparing = (comparingIds ?? EMPTY_ID_SET).has(paragraph.id);
 
               const handleKeyDown = (event: KeyboardEvent<HTMLElement>) => {
                 if (event.key === 'Enter' || event.key === ' ') {
@@ -824,7 +1033,22 @@ function ParagraphTabView({
                           严谨重试 (带QA反馈)
                         </ActionButton>
                       ) : null}
+
+                      {onCompareParagraph ? (
+                        <ActionButton
+                          variant="ghost"
+                          busy={comparing}
+                          onClick={() => onCompareParagraph(paragraph)}
+                          title="同段并行生成两版译文：严谨直译 vs 学术润色，并对两版分别打分"
+                          className="text-[11px]"
+                        >
+                          <ArrowLeftRight className="size-3.5" aria-hidden />
+                          {comparison ? '重新对照' : '双风格对照 (严谨 vs 流畅)'}
+                        </ActionButton>
+                      ) : null}
                     </div>
+
+                    {comparison ? <ComparisonCard comparison={comparison} /> : null}
                   </article>
                 </li>
               );

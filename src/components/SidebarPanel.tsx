@@ -1,31 +1,37 @@
 /**
  * VeritasPDF — left sidebar shell.
  *
- * Four tabs, modelled on Zotero's PDF reader sidebar:
+ * Five tabs, modelled on Zotero / PDF Expert's PDF reader sidebar:
  *   library     → document cards (open / sample / delete)
+ *   thumbnails  → lazy page thumbnails with jump-to-page + annotation / translation badges
  *   outline     → collapsible PDF bookmark tree
- *   annotations → colour-filtered, searchable annotation list with inline comments
+ *   annotations → colour + tag filtered, searchable annotation list with inline comments
  *   glossary    → embeds <GlossaryPanel />
  *
  * The component is fully controlled: all persistence and navigation live in <App />.
  */
 
 import { useEffect, useMemo, useRef, useState } from 'react';
+import type { PDFDocumentProxy } from 'pdfjs-dist';
 import {
   BookMarked,
   Check,
   ChevronDown,
   ChevronRight,
   Download,
+  FileDown,
   FilePlus2,
   FileText,
   Highlighter,
+  LayoutGrid,
   Languages,
   ListTree,
   Loader2,
+  NotebookPen,
   Pencil,
   Search,
   Sparkles,
+  Tag,
   Trash2,
   Upload,
   X,
@@ -33,6 +39,7 @@ import {
 import type {
   AnnotationColor,
   AnnotationType,
+  ExtractedParagraph,
   GlossaryEntry,
   OutlineItem,
   PdfAnnotation,
@@ -40,6 +47,7 @@ import type {
   SidebarTab,
 } from '../types';
 import { GlossaryPanel } from './GlossaryPanel';
+import { ThumbnailsPanel } from './ThumbnailsPanel';
 
 export interface SidebarPanelProps {
   tab: SidebarTab;
@@ -75,12 +83,25 @@ export interface SidebarPanelProps {
   onSaveGlossaryEntry: (entry: GlossaryEntry) => void;
   onDeleteGlossaryEntry: (id: string) => void;
 
+  /* Thumbnails (optional — the tab degrades to an empty-state hint without a document) */
+  pdfDocument?: PDFDocumentProxy | null;
+  /** Pages that already have translations; drives the per-thumbnail 已译 badge. */
+  translatedPages?: Set<number>;
+
+  /* Academic export / tagging (optional) */
+  /** Whole-document paragraphs, forwarded to <GlossaryPanel /> for term mining. */
+  allParagraphs?: ExtractedParagraph[];
+  onChangeAnnotationTags?: (annotationId: string, tags: string[]) => void;
+  onExportAnkiCsv?: () => void;
+  onExportStudyNote?: () => void;
+
   /** Mobile sheet close affordance. */
   onClose?: () => void;
 }
 
 const TABS: ReadonlyArray<{ id: SidebarTab; label: string; Icon: typeof ListTree }> = [
   { id: 'library', label: '书库', Icon: BookMarked },
+  { id: 'thumbnails', label: '缩略图', Icon: LayoutGrid },
   { id: 'outline', label: '大纲', Icon: ListTree },
   { id: 'annotations', label: '批注', Icon: Highlighter },
   { id: 'glossary', label: '术语表', Icon: Languages },
@@ -103,6 +124,29 @@ const TYPE_LABEL: Record<AnnotationType, string> = {
 };
 
 const COLOR_ORDER: readonly AnnotationColor[] = ['yellow', 'green', 'blue', 'pink', 'purple'];
+
+/** 标签长度上限：徽章要能在一行里放下，且 Anki / Markdown 导出不会撑爆表格 */
+const TAG_MAX_LENGTH = 24;
+
+/** 规范化单个标签：折叠空白、去首尾、截断，空串返回 null */
+function normalizeTag(raw: string): string | null {
+  const clean = raw.replace(/\s+/g, ' ').trim().slice(0, TAG_MAX_LENGTH);
+  return clean.length > 0 ? clean : null;
+}
+
+/** 追加标签（去重、忽略空值、保持既有顺序） */
+function appendTag(tags: readonly string[], raw: string): string[] {
+  const next = normalizeTag(raw);
+  if (!next) return tags.slice();
+  const exists = tags.some((tag) => tag.toLowerCase() === next.toLowerCase());
+  return exists ? tags.slice() : [...tags, next];
+}
+
+/** 移除标签（大小写不敏感） */
+function removeTag(tags: readonly string[], target: string): string[] {
+  const needle = target.toLowerCase();
+  return tags.filter((tag) => tag.toLowerCase() !== needle);
+}
 
 function formatRelativeTime(timestamp: number): string {
   if (!Number.isFinite(timestamp) || timestamp <= 0) return '—';
@@ -400,6 +444,8 @@ interface AnnotationCardProps {
   onChangeColor: (color: AnnotationColor) => void;
   onJumpToPage: (pageNumber: number) => void;
   onDelete: () => void;
+  /** 标签编辑：未提供回调时标签只读展示 */
+  onChangeTags?: (tags: string[]) => void;
 }
 
 function AnnotationCard({
@@ -410,9 +456,11 @@ function AnnotationCard({
   onChangeColor,
   onJumpToPage,
   onDelete,
+  onChangeTags,
 }: AnnotationCardProps) {
   const [comment, setComment] = useState(annotation.comment);
   const [editing, setEditing] = useState(false);
+  const [tagDraft, setTagDraft] = useState('');
   const committed = useRef(annotation.comment);
 
   useEffect(() => {
@@ -426,6 +474,15 @@ function AnnotationCard({
       committed.current = comment;
       onChangeComment(comment);
     }
+  };
+
+  const canEditTags = typeof onChangeTags === 'function';
+
+  const commitTagDraft = (): void => {
+    if (!canEditTags) return;
+    const next = appendTag(annotation.tags, tagDraft);
+    setTagDraft('');
+    if (next.length !== annotation.tags.length) onChangeTags(next);
   };
 
   return (
@@ -533,6 +590,54 @@ function AnnotationCard({
             />
           ))}
         </div>
+
+        {/* 标签：芯片 + 行内快速添加 */}
+        {annotation.tags.length > 0 || canEditTags ? (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            {annotation.tags.map((tag) => (
+              <span
+                key={tag}
+                className="vp-chip gap-0.5 py-0 text-[10.5px] leading-4"
+                title={`标签：${tag}`}
+              >
+                <Tag size={9} className="opacity-60" aria-hidden />
+                <span className="max-w-[9rem] truncate">{tag}</span>
+                {canEditTags ? (
+                  <button
+                    type="button"
+                    aria-label={`移除标签 ${tag}`}
+                    className="ml-0.5 rounded-full px-0.5 leading-none opacity-60 transition-opacity hover:opacity-100"
+                    onClick={() => onChangeTags(removeTag(annotation.tags, tag))}
+                  >
+                    <X size={9} aria-hidden />
+                  </button>
+                ) : null}
+              </span>
+            ))}
+
+            {canEditTags ? (
+              <input
+                className="vp-input h-5 w-[5.5rem] px-1.5 py-0 text-[10.5px]"
+                placeholder="+ 标签"
+                value={tagDraft}
+                maxLength={TAG_MAX_LENGTH}
+                aria-label={`为第 ${annotation.pageNumber} 页的批注添加标签`}
+                onChange={(event) => setTagDraft(event.target.value)}
+                onBlur={commitTagDraft}
+                onKeyDown={(event) => {
+                  if (event.key === 'Enter') {
+                    event.preventDefault();
+                    commitTagDraft();
+                  }
+                  if (event.key === 'Escape') {
+                    event.preventDefault();
+                    setTagDraft('');
+                  }
+                }}
+              />
+            ) : null}
+          </div>
+        ) : null}
       </div>
     </div>
   );
@@ -544,11 +649,14 @@ interface AnnotationsTabProps {
   onSelectAnnotation: (annotation: PdfAnnotation) => void;
   onChangeAnnotationComment: (annotationId: string, comment: string) => void;
   onChangeAnnotationColor: (annotationId: string, color: AnnotationColor) => void;
+  onChangeAnnotationTags?: (annotationId: string, tags: string[]) => void;
   onDeleteAnnotation: (annotationId: string) => void;
   onJumpToPage: (pageNumber: number) => void;
   onExportAnnotationsMarkdown: () => void;
   onExportAnnotationsJson: () => void;
   onImportAnnotations: (json: string) => void;
+  onExportStudyNote?: () => void;
+  onExportAnkiCsv?: () => void;
 }
 
 function AnnotationsTab({
@@ -557,13 +665,17 @@ function AnnotationsTab({
   onSelectAnnotation,
   onChangeAnnotationComment,
   onChangeAnnotationColor,
+  onChangeAnnotationTags,
   onDeleteAnnotation,
   onJumpToPage,
   onExportAnnotationsMarkdown,
   onExportAnnotationsJson,
   onImportAnnotations,
+  onExportStudyNote,
+  onExportAnkiCsv,
 }: AnnotationsTabProps) {
   const [colorFilter, setColorFilter] = useState<AnnotationColor | 'all'>('all');
+  const [tagFilter, setTagFilter] = useState<string | null>(null);
   const [query, setQuery] = useState('');
   const [importError, setImportError] = useState<string | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
@@ -572,6 +684,10 @@ function AnnotationsTab({
     const needle = query.trim().toLowerCase();
     return annotations.filter((annotation) => {
       if (colorFilter !== 'all' && annotation.color !== colorFilter) return false;
+      if (tagFilter !== null) {
+        const active = tagFilter.toLowerCase();
+        if (!annotation.tags.some((tag) => tag.toLowerCase() === active)) return false;
+      }
       if (!needle) return true;
       return (
         annotation.selectedText.toLowerCase().includes(needle) ||
@@ -579,7 +695,23 @@ function AnnotationsTab({
         annotation.tags.some((tag) => tag.toLowerCase().includes(needle))
       );
     });
-  }, [annotations, colorFilter, query]);
+  }, [annotations, colorFilter, tagFilter, query]);
+
+  /** 标签 → 出现次数，按次数降序（同次数按字典序），用于内联筛选行 */
+  const tagCounts = useMemo(() => {
+    const counts = new Map<string, { label: string; count: number }>();
+    for (const annotation of annotations) {
+      for (const tag of annotation.tags) {
+        const key = tag.toLowerCase();
+        const existing = counts.get(key);
+        if (existing) existing.count += 1;
+        else counts.set(key, { label: tag, count: 1 });
+      }
+    }
+    return Array.from(counts.values()).sort((a, b) =>
+      b.count !== a.count ? b.count - a.count : a.label.localeCompare(b.label, 'zh-CN'),
+    );
+  }, [annotations]);
 
   const colorCounts = useMemo(() => {
     const counts: Record<AnnotationColor, number> = {
@@ -659,6 +791,55 @@ function AnnotationsTab({
           ))}
         </div>
 
+        {/* 标签筛选：一键按标签收敛列表 */}
+        {tagCounts.length > 0 ? (
+          <div className="flex flex-wrap items-center gap-1" role="group" aria-label="按标签筛选">
+            <Tag size={11} className="vp-text-muted shrink-0" aria-hidden />
+            {tagCounts.map(({ label, count }) => {
+              const active = tagFilter !== null && tagFilter.toLowerCase() === label.toLowerCase();
+              return (
+                <button
+                  key={label}
+                  type="button"
+                  className="vp-chip text-[10.5px]"
+                  aria-pressed={active}
+                  style={
+                    active
+                      ? {
+                          borderColor: 'var(--vp-accent)',
+                          color: 'var(--vp-accent-text)',
+                          background: 'color-mix(in srgb, var(--vp-accent) 14%, transparent)',
+                        }
+                      : undefined
+                  }
+                  onClick={() =>
+                    setTagFilter((current) =>
+                      current !== null && current.toLowerCase() === label.toLowerCase()
+                        ? null
+                        : label,
+                    )
+                  }
+                  title={`仅看标签「${label}」`}
+                >
+                  <span className="max-w-[7rem] truncate">{label}</span>
+                  <span className="vp-tabular opacity-70">{count}</span>
+                </button>
+              );
+            })}
+            {tagFilter !== null ? (
+              <button
+                type="button"
+                className="vp-btn vp-btn-ghost vp-btn-icon vp-text-muted h-5 w-5"
+                onClick={() => setTagFilter(null)}
+                aria-label="清除标签筛选"
+                title="清除标签筛选"
+              >
+                <X size={11} aria-hidden />
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         <div className="grid grid-cols-3 gap-1">
           <button
             type="button"
@@ -702,6 +883,34 @@ function AnnotationsTab({
           />
         </div>
 
+        {/* 学术沉淀：精读笔记 / Anki 卡片 */}
+        {onExportStudyNote || onExportAnkiCsv ? (
+          <div className="grid grid-cols-2 gap-1">
+            {onExportStudyNote ? (
+              <button
+                type="button"
+                className="vp-btn text-[11px]"
+                onClick={onExportStudyNote}
+                title="导出精读笔记：速览 + 批注 + 术语，可直接放进 Obsidian / MarginNote"
+              >
+                <NotebookPen size={12} aria-hidden />
+                导出精读笔记 (.md)
+              </button>
+            ) : null}
+            {onExportAnkiCsv ? (
+              <button
+                type="button"
+                className="vp-btn text-[11px]"
+                onClick={onExportAnkiCsv}
+                title="导出 Anki 可导入的 CSV（术语 + 批注，UTF-8 BOM）"
+              >
+                <FileDown size={12} aria-hidden />
+                导出 Anki (.csv)
+              </button>
+            ) : null}
+          </div>
+        ) : null}
+
         {importError ? (
           <p className="text-[11px]" style={{ color: 'var(--vp-danger)' }}>
             {importError}
@@ -726,6 +935,11 @@ function AnnotationsTab({
                   onSelect={() => onSelectAnnotation(annotation)}
                   onChangeComment={(comment) => onChangeAnnotationComment(annotation.id, comment)}
                   onChangeColor={(color) => onChangeAnnotationColor(annotation.id, color)}
+                  onChangeTags={
+                    onChangeAnnotationTags
+                      ? (tags) => onChangeAnnotationTags(annotation.id, tags)
+                      : undefined
+                  }
                   onJumpToPage={onJumpToPage}
                   onDelete={() => onDeleteAnnotation(annotation.id)}
                 />
@@ -767,8 +981,17 @@ export function SidebarPanel({
   glossaryEntries,
   onSaveGlossaryEntry,
   onDeleteGlossaryEntry,
+  pdfDocument,
+  translatedPages,
+  allParagraphs,
+  onChangeAnnotationTags,
+  onExportAnkiCsv,
+  onExportStudyNote,
   onClose,
 }: SidebarPanelProps) {
+  /** 缩略图徽章需要稳定引用：未传时给一个空集合，避免每帧新建触发重渲染 */
+  const emptyTranslatedPages = useMemo(() => new Set<number>(), []);
+  const thumbnailTranslatedPages = translatedPages ?? emptyTranslatedPages;
   return (
     <div
       className="vp-surface flex h-full min-h-0 flex-col border-r"
@@ -831,6 +1054,18 @@ export function SidebarPanel({
           </div>
         ) : null}
 
+        {tab === 'thumbnails' ? (
+          <div className="flex min-h-0 flex-1 flex-col">
+            <ThumbnailsPanel
+              pdfDocument={pdfDocument ?? null}
+              currentPage={currentPage}
+              annotations={annotations}
+              translatedPages={thumbnailTranslatedPages}
+              onJumpToPage={onJumpToPage}
+            />
+          </div>
+        ) : null}
+
         {tab === 'outline' ? (
           <div className="vp-scroll min-h-0 flex-1 overflow-y-auto">
             <OutlineTab outline={outline} currentPage={currentPage} onJumpToPage={onJumpToPage} />
@@ -844,11 +1079,14 @@ export function SidebarPanel({
             onSelectAnnotation={onSelectAnnotation}
             onChangeAnnotationComment={onChangeAnnotationComment}
             onChangeAnnotationColor={onChangeAnnotationColor}
+            onChangeAnnotationTags={onChangeAnnotationTags}
             onDeleteAnnotation={onDeleteAnnotation}
             onJumpToPage={onJumpToPage}
             onExportAnnotationsMarkdown={onExportAnnotationsMarkdown}
             onExportAnnotationsJson={onExportAnnotationsJson}
             onImportAnnotations={onImportAnnotations}
+            onExportStudyNote={onExportStudyNote}
+            onExportAnkiCsv={onExportAnkiCsv}
           />
         ) : null}
 
@@ -859,6 +1097,8 @@ export function SidebarPanel({
               entries={glossaryEntries}
               onSaveEntry={onSaveGlossaryEntry}
               onDeleteEntry={onDeleteGlossaryEntry}
+              allParagraphs={allParagraphs}
+              onExportAnkiCsv={onExportAnkiCsv}
             />
           </div>
         ) : null}
