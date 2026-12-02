@@ -24,6 +24,7 @@ import {
   PenTool,
   RefreshCw,
   RotateCw,
+  Rows3,
   ScanLine,
   Scissors,
   Search,
@@ -158,6 +159,7 @@ import { SearchBar } from './components/SearchBar';
 import { SelectionPopover } from './components/SelectionPopover';
 import { SidebarPanel } from './components/SidebarPanel';
 import { TranslationPanel } from './components/TranslationPanel';
+import { InterleavedBilingualView } from './components/InterleavedBilingualView';
 import { SettingsModal } from './components/SettingsModal';
 import { TtsPlayerBar } from './components/TtsPlayerBar';
 import { ShortcutsModal } from './components/ShortcutsModal';
@@ -282,6 +284,54 @@ const PDF_FILTER_LABEL: Record<PdfCanvasFilter, string> = {
 
 /** 旋转循环：0 → 90 → 180 → 270 → 0 */
 const ROTATION_CYCLE: readonly number[] = [0, 90, 180, 270];
+
+/* -------------------------------------------------------------------------- */
+/* 阅读视图 4 模式                                                              */
+/* -------------------------------------------------------------------------- */
+
+/** 顺序即工具栏循环顺序：逐段排版 → 双语对照 → 页内译文 → 单页阅读 → 回到起点。 */
+const VIEW_MODE_ORDER: readonly ReaderViewMode[] = [
+  'bilingual-interleaved',
+  'bilingual-side',
+  'bilingual-overlay',
+  'single',
+];
+
+const VIEW_MODE_LABEL: Record<ReaderViewMode, string> = {
+  'bilingual-interleaved': '逐段排版',
+  'bilingual-side': '双语对照',
+  'bilingual-overlay': '页内译文',
+  single: '单页阅读',
+};
+
+const VIEW_MODE_HINT: Record<ReaderViewMode, string> = {
+  'bilingual-interleaved':
+    '逐段排版：原文段落按标题 / 列表 / 公式 / 脚注层级排布，译文紧贴每段原文正下方，单栏与双栏 PDF 都能逐段对照',
+  'bilingual-side': '双语对照：PDF 原图 + 右侧严谨翻译栏并排阅读',
+  'bilingual-overlay': '页内译文：保留 PDF 原图，译文锚定在画布中各段之下',
+  single: '单页阅读：只看原文画布，不叠加任何译文',
+};
+
+/** 循环到下一个视图模式（永不返回 undefined）。 */
+function nextViewMode(mode: ReaderViewMode): ReaderViewMode {
+  const index = VIEW_MODE_ORDER.indexOf(mode);
+  const next = VIEW_MODE_ORDER[(index + 1) % VIEW_MODE_ORDER.length];
+  return next ?? VIEW_MODE_ORDER[0] ?? 'bilingual-side';
+}
+
+/** 视图模式 → 工具栏图标。 */
+function ViewModeIcon({ mode }: { mode: ReaderViewMode }): ReactElement {
+  if (mode === 'bilingual-interleaved') {
+    return <Rows3 className="h-3.5 w-3.5 text-indigo-300" />;
+  }
+  if (mode === 'bilingual-overlay') {
+    return <Layers className="h-3.5 w-3.5 text-emerald-400" />;
+  }
+  if (mode === 'bilingual-side') {
+    return <Columns2 className="h-3.5 w-3.5 text-indigo-400" />;
+  }
+  return <BookOpen className="h-3.5 w-3.5 text-slate-300" />;
+}
 
 /** 全文检索输入防抖，避免逐字符重建整篇索引。 */
 const SEARCH_DEBOUNCE_MS = 220;
@@ -2508,30 +2558,17 @@ export default function App(): ReactElement {
 
           <button
             type="button"
-            onClick={() =>
-              setViewMode((m) =>
-                m === 'bilingual-side'
-                  ? 'bilingual-overlay'
-                  : m === 'bilingual-overlay'
-                    ? 'single'
-                    : 'bilingual-side',
-              )
-            }
-            className="hidden items-center gap-1 rounded-lg border border-slate-700/80 px-2 py-1 text-xs text-slate-200 hover:bg-slate-800 md:inline-flex"
-            title="切换视图：双语对照 / 页内悬浮译文 / 纯净阅读"
+            onClick={() => setViewMode((m) => nextViewMode(m))}
+            aria-label={`阅读视图：当前 ${VIEW_MODE_LABEL[viewMode]}，点击切换到 ${VIEW_MODE_LABEL[nextViewMode(viewMode)]}`}
+            className={`hidden items-center gap-1 rounded-lg border px-2 py-1 text-xs md:inline-flex ${
+              viewMode === 'bilingual-interleaved'
+                ? 'border-indigo-500/60 bg-slate-800 text-indigo-200'
+                : 'border-slate-700/80 text-slate-200 hover:bg-slate-800'
+            }`}
+            title={`当前：${VIEW_MODE_LABEL[viewMode]} — ${VIEW_MODE_HINT[viewMode]}\n点击切换到「${VIEW_MODE_LABEL[nextViewMode(viewMode)]}」`}
           >
-            {viewMode === 'bilingual-overlay' ? (
-              <Layers className="h-3.5 w-3.5 text-emerald-400" />
-            ) : (
-              <Columns2 className="h-3.5 w-3.5 text-indigo-400" />
-            )}
-            <span>
-              {viewMode === 'bilingual-side'
-                ? '双语对照'
-                : viewMode === 'bilingual-overlay'
-                  ? '页内译文'
-                  : '单页阅读'}
-            </span>
+            <ViewModeIcon mode={viewMode} />
+            <span>{VIEW_MODE_LABEL[viewMode]}</span>
           </button>
 
           {/* 书签：当前页已打书签时图标填充琥珀色 */}
@@ -2799,7 +2836,34 @@ export default function App(): ReactElement {
             </div>
           )}
 
-          {!loadingPdf && pdfDoc && (
+          {/* 逐段排版：原文层级 + 紧贴其下的译文，占满阅读区宽度 */}
+          {!loadingPdf && pdfDoc && viewMode === 'bilingual-interleaved' && (
+            <div className="w-full min-w-0">
+              <InterleavedBilingualView
+                docTitle={activeDoc?.title ?? '未命名文档'}
+                currentPage={currentPage}
+                totalPages={pdfDoc.numPages}
+                pageParagraphs={pageParagraphs}
+                allParagraphs={allParagraphs}
+                translations={translations}
+                translatingIds={translatingIds}
+                selectedParagraphId={selectedParagraphId}
+                theme={settings.theme}
+                showQA={features.translationQA}
+                onSelectParagraph={(p) => {
+                  setSelectedParagraphId(p.id);
+                  setCurrentPage(p.pageNumber);
+                }}
+                onTranslateParagraph={(p) => void runParagraphTranslation(p)}
+                onRetranslateStrictly={(p, prev) => void runParagraphTranslation(p, prev)}
+                onTranslateCurrentPage={() => void handleTranslateCurrentPage()}
+                onStartFullDoc={() => void handleStartFullDoc()}
+                onJumpToPage={(pageNumber) => setCurrentPage(pageNumber)}
+              />
+            </div>
+          )}
+
+          {!loadingPdf && pdfDoc && viewMode !== 'bilingual-interleaved' && (
             <div
               className={
                 spreadActive ? 'flex w-full flex-row items-start justify-center gap-3' : 'contents'
@@ -2920,6 +2984,10 @@ export default function App(): ReactElement {
               onExportBilingualMarkdown={handleExportBilingualMarkdown}
               onExportBilingualHtml={handleExportBilingualHtml}
               onJumpToPage={(p) => setCurrentPage(p)}
+              onOpenInterleavedView={() => {
+                setViewMode('bilingual-interleaved');
+                if (isMobile) setMobileSheet('none');
+              }}
               config={settings.translation}
               digest={digest}
               onDigestChange={setDigest}
@@ -3031,6 +3099,10 @@ export default function App(): ReactElement {
                     onJumpToPage={(p) => {
                       setCurrentPage(p);
                       setMobileSheet('none');
+                    }}
+                    onOpenInterleavedView={() => {
+                      setViewMode('bilingual-interleaved');
+                      if (isMobile) setMobileSheet('none');
                     }}
                     config={settings.translation}
                     digest={digest}

@@ -35,6 +35,7 @@ import {
   Play,
   Quote,
   RotateCcw,
+  Rows3,
   ShieldCheck,
   Sparkles,
   X,
@@ -99,6 +100,13 @@ export interface TranslationPanelProps {
   onExportBilingualHtml: () => void;
 
   onJumpToPage: (pageNumber: number) => void;
+
+  /* ---- 逐段排版视图（可选：提供后在段落 / 全篇两个 Tab 头部出现入口按钮） ---- */
+  /**
+   * 打开全宽「逐段排版」阅读视图（`viewMode === 'bilingual-interleaved'`）。
+   * 右栏宽度不足以呈现逐段交错版式，因此这里只负责派发跳转，排版由 `<main>` 承担。
+   */
+  onOpenInterleavedView?: () => void;
 
   /* ---- AI 精读（可选，缺省时该 Tab 显示配置提示） ---- */
   config?: TranslationConfig;
@@ -439,6 +447,140 @@ function ActionButton({
 }
 
 /* -------------------------------------------------------------------------- */
+/* 逐段排版：原文（保留 ParagraphKind 层级）+ 紧贴其下的译文块                    */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 段落类型 → 原文排版。层级必须靠字号 / 字重 / 斜体 / 等宽 / 缩进来表达，
+ * 这样右栏里的原文读起来仍像一份文档，而不是一串等值的卡片文本。
+ */
+const KIND_SOURCE_CLASS: Record<ParagraphKind, string> = {
+  heading: 'text-[14.5px] leading-snug font-semibold',
+  body: 'text-[12.5px] leading-relaxed',
+  caption: 'text-[11.5px] leading-snug italic',
+  footnote: 'text-[11px] leading-snug',
+  formula: 'text-[12.5px] leading-relaxed font-mono text-center',
+  list: 'text-[12.5px] leading-relaxed',
+};
+
+/** 段落类型 → 译文排版：与原文同级，但标题略收半档，避免译文比原文更抢眼。 */
+const KIND_TARGET_CLASS: Record<ParagraphKind, string> = {
+  heading: 'text-[14px] leading-snug font-semibold',
+  body: 'text-[12.5px] leading-relaxed',
+  caption: 'text-[11.5px] leading-snug italic',
+  footnote: 'text-[11px] leading-snug',
+  formula: 'text-[12.5px] leading-relaxed font-mono text-center',
+  list: 'text-[12.5px] leading-relaxed',
+};
+
+/** 原文颜色：标题用正文色，脚注/图表说明偏柔和，与译文形成主次。 */
+function sourceTextColor(kind: ParagraphKind): string {
+  if (kind === 'heading') return 'var(--vp-text)';
+  if (kind === 'footnote' || kind === 'caption') return 'var(--vp-text-muted)';
+  return 'var(--vp-text-soft)';
+}
+
+/**
+ * 渲染单个原段落，并把译文块**直接挂在原段落下方**（`border-l-2 border-indigo-400/75`），
+ * 于是「原文 → 译文」按阅读顺序自上而下排列，逐段交错版式在窄栏里也成立。
+ */
+function ParagraphInterleavedBlock({
+  paragraph,
+  result,
+  busy,
+  showHeadingRule,
+}: {
+  paragraph: ExtractedParagraph;
+  result?: ParagraphTranslationResult;
+  busy: boolean;
+  /** 标题段左侧加一条竖线，强化章节起点 */
+  showHeadingRule?: boolean;
+}) {
+  const kind = paragraph.kind;
+  const isList = kind === 'list';
+  const isHeading = kind === 'heading';
+
+  return (
+    <div className="min-w-0">
+      {/* 原文：列表段加圆点并整体缩进，公式段居中，标题段加粗放大 */}
+      <div
+        className={cx(
+          'flex min-w-0 gap-1.5',
+          isHeading && showHeadingRule && 'border-l-2 pl-2',
+        )}
+        style={
+          isHeading && showHeadingRule
+            ? { borderColor: `color-mix(in srgb, var(--vp-accent) 55%, transparent)` }
+            : undefined
+        }
+      >
+        {isList ? (
+          <span
+            className="mt-[0.45em] size-1.5 shrink-0 rounded-full"
+            style={{ background: 'var(--vp-accent)' }}
+            aria-hidden
+          />
+        ) : null}
+        <p
+          className={cx(
+            'min-w-0 flex-1 break-words whitespace-pre-wrap',
+            KIND_SOURCE_CLASS[kind],
+            isList && 'pl-1',
+            !isHeading && 'vp-text-soft',
+          )}
+          style={{ color: sourceTextColor(kind) }}
+        >
+          {paragraph.text}
+        </p>
+      </div>
+
+      {/* 译文：紧贴原段落下方，左侧靛蓝色细条把「译文 ≠ 原文」标出来 */}
+      {result ? (
+        <div className="mt-1.5 border-l-2 border-indigo-400/75 pl-2.5">
+          <p
+            className={cx('break-words whitespace-pre-wrap', KIND_TARGET_CLASS[kind])}
+            style={{ color: 'var(--vp-text)' }}
+          >
+            {result.translatedText}
+          </p>
+          {result.notes ? (
+            <p
+              className="mt-1 border-l-2 pl-2 text-[10.5px] leading-relaxed"
+              style={{ borderColor: 'var(--vp-border)', color: 'var(--vp-text-muted)' }}
+            >
+              {result.notes}
+            </p>
+          ) : null}
+        </div>
+      ) : busy ? (
+        <p
+          className="mt-1.5 flex items-center gap-1 border-l-2 border-indigo-400/75 pl-2.5 text-[11px]"
+          style={{ color: 'var(--vp-accent-text)' }}
+        >
+          <Loader2 className="size-3 animate-spin" aria-hidden />
+          正在翻译该段…
+        </p>
+      ) : null}
+    </div>
+  );
+}
+
+/** 段落 / 全篇两个 Tab 头部共用的「逐段排版视图」入口。 */
+function InterleavedViewButton({ onOpen }: { onOpen: () => void }) {
+  return (
+    <ActionButton
+      variant="ghost"
+      onClick={onOpen}
+      title="打开全宽逐段排版视图：每段原文下方紧跟译文，保留标题 / 列表 / 公式层级"
+      className="gap-1 border-indigo-400/60 text-indigo-300"
+    >
+      <Rows3 className="size-3.5" aria-hidden />
+      逐段排版视图
+    </ActionButton>
+  );
+}
+
+/* -------------------------------------------------------------------------- */
 /* AI 精读：未注入配置时的降级态                                                */
 /* -------------------------------------------------------------------------- */
 
@@ -600,6 +742,7 @@ export function TranslationPanel({
   onExportBilingualMarkdown,
   onExportBilingualHtml,
   onJumpToPage,
+  onOpenInterleavedView,
   config,
   digest,
   onDigestChange,
@@ -785,6 +928,7 @@ export function TranslationPanel({
             onTranslateParagraph={onTranslateParagraph}
             onRetranslateStrictly={onRetranslateStrictly}
             onTranslateCurrentPage={onTranslateCurrentPage}
+            onOpenInterleavedView={onOpenInterleavedView}
             comparisons={comparisons}
             comparingIds={comparingIds}
             onCompareParagraph={onCompareParagraph}
@@ -813,6 +957,7 @@ export function TranslationPanel({
             onExportBilingualHtml={onExportBilingualHtml}
             onJumpToPage={onJumpToPage}
             onSelectParagraph={onSelectParagraph}
+            onOpenInterleavedView={onOpenInterleavedView}
           />
         ) : null}
 
@@ -893,6 +1038,8 @@ interface ParagraphTabProps {
   onTranslateParagraph: (p: ExtractedParagraph) => void;
   onRetranslateStrictly: (p: ExtractedParagraph, prev: ParagraphTranslationResult) => void;
   onTranslateCurrentPage: () => void;
+  /** 提供时在页头渲染「逐段排版视图」入口。 */
+  onOpenInterleavedView?: () => void;
   comparisons?: Map<string, DualTranslationComparison>;
   comparingIds?: Set<string>;
   onCompareParagraph?: (p: ExtractedParagraph) => void;
@@ -913,6 +1060,7 @@ function ParagraphTabView({
   onTranslateParagraph,
   onRetranslateStrictly,
   onTranslateCurrentPage,
+  onOpenInterleavedView,
   comparisons,
   comparingIds,
   onCompareParagraph,
@@ -920,7 +1068,6 @@ function ParagraphTabView({
   enableQa,
 }: ParagraphTabProps) {
   const [expandedQa, setExpandedQa] = useState<Record<string, boolean>>({});
-  const [expandedText, setExpandedText] = useState<Record<string, boolean>>({});
 
   const pageBusy = useMemo(
     () => pageParagraphs.some((paragraph) => translatingIds.has(paragraph.id)),
@@ -928,7 +1075,6 @@ function ParagraphTabView({
   );
 
   const toggleQa = (id: string) => setExpandedQa((prev) => ({ ...prev, [id]: !prev[id] }));
-  const toggleText = (id: string) => setExpandedText((prev) => ({ ...prev, [id]: !prev[id] }));
 
   return (
     <div
@@ -947,16 +1093,21 @@ function ParagraphTabView({
           <span className="vp-tabular font-semibold" style={{ color: 'var(--vp-text)' }}>{pageParagraphs.length}</span> 段 · 已译{' '}
           <span className="vp-tabular font-semibold" style={{ color: 'var(--vp-ok)' }}>{pageTranslatedCount}</span>
         </p>
-        <ActionButton
-          variant="primary"
-          onClick={onTranslateCurrentPage}
-          disabled={pageParagraphs.length === 0}
-          busy={pageBusy}
-          title="按阅读顺序翻译当前页所有段落（已缓存的段落不会重复请求）"
-        >
-          <Languages className="size-3.5" aria-hidden />
-          翻译当前页全部段落
-        </ActionButton>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {onOpenInterleavedView ? (
+            <InterleavedViewButton onOpen={onOpenInterleavedView} />
+          ) : null}
+          <ActionButton
+            variant="primary"
+            onClick={onTranslateCurrentPage}
+            disabled={pageParagraphs.length === 0}
+            busy={pageBusy}
+            title="按阅读顺序翻译当前页所有段落（已缓存的段落不会重复请求）"
+          >
+            <Languages className="size-3.5" aria-hidden />
+            翻译当前页全部段落
+          </ActionButton>
+        </div>
       </div>
 
       <div className="vp-scroll min-h-0 flex-1 overflow-y-auto px-2 py-2">
@@ -971,7 +1122,6 @@ function ParagraphTabView({
               const busy = translatingIds.has(paragraph.id);
               const selected = selectedParagraphId === paragraph.id;
               const qaExpanded = Boolean(expandedQa[paragraph.id]);
-              const textExpanded = Boolean(expandedText[paragraph.id]);
               // 质检关闭时既不显示「需复核」徽章，也不提供带 QA 反馈的严谨重试
               const needsStrictRetry = enableQa && result ? hasBlockingIssues(result.qa) : false;
               const comparison = (comparisons ?? EMPTY_COMPARISONS).get(paragraph.id);
@@ -1035,60 +1185,33 @@ function ParagraphTabView({
                       </div>
                     </div>
 
-                    {/* 原文 */}
-                    <p
-                      className={cx(
-                        'vp-text-muted mt-1.5 text-[12.5px] leading-relaxed break-words whitespace-pre-wrap',
-                        !textExpanded && 'vp-truncate-2',
-                        paragraph.text.length > 180 && 'cursor-zoom-in',
-                      )}
-                      onClick={(event) => {
-                        if (paragraph.text.length > 180) {
-                          event.stopPropagation();
-                          toggleText(paragraph.id);
-                        }
-                      }}
-                      title={paragraph.text.length > 180 ? '点击展开 / 收起原文' : undefined}
-                    >
-                      {paragraph.text}
-                    </p>
+                    {/* 原文 → 译文：按阅读顺序自上而下，译文紧贴原段落下方 */}
+                    <div className="mt-1.5">
+                      <ParagraphInterleavedBlock
+                        paragraph={paragraph}
+                        result={result}
+                        busy={busy}
+                        showHeadingRule
+                      />
+                    </div>
 
-                    {/* 译文 */}
+                    {/* 译文来源与时间戳（版式信息之外的最小元数据） */}
                     {result ? (
-                      <div
-                        className="mt-2 rounded-lg border p-2"
-                        style={{
-                          borderColor: 'color-mix(in srgb, var(--vp-ok) 24%, var(--vp-border))',
-                          background: 'color-mix(in srgb, var(--vp-ok) 7%, var(--vp-surface-2))',
-                        }}
-                      >
-                        <p className="text-[13px] leading-relaxed break-words whitespace-pre-wrap">
-                          {result.translatedText}
-                        </p>
-                        {result.notes ? (
-                          <p
-                            className="vp-text-soft mt-1 border-l-2 pl-2 text-[11px] leading-relaxed"
-                            style={{ borderColor: 'var(--vp-border)' }}
-                          >
-                            {result.notes}
-                          </p>
+                      <p className="vp-text-muted mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
+                        <span className="inline-flex items-center gap-0.5">
+                          <Check className="size-2.5" aria-hidden />
+                          {result.provider}
+                        </span>
+                        <span className="truncate">{result.model}</span>
+                        {result.cached ? (
+                          <span style={{ color: 'var(--vp-accent-text)' }}>缓存命中</span>
                         ) : null}
-                        <p className="vp-text-muted mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-[10px]">
-                          <span className="inline-flex items-center gap-0.5">
-                            <Check className="size-2.5" aria-hidden />
-                            {result.provider}
-                          </span>
-                          <span className="truncate">{result.model}</span>
-                          {result.cached ? (
-                            <span style={{ color: 'var(--vp-accent-text)' }}>缓存命中</span>
-                          ) : null}
-                          <span className="vp-tabular">
-                            {new Date(result.translatedAt).toLocaleTimeString('zh-CN')}
-                          </span>
-                        </p>
-                        <QaIssueList issues={enableQa && qaExpanded ? result.qa.issues : []} />
-                      </div>
+                        <span className="vp-tabular">
+                          {new Date(result.translatedAt).toLocaleTimeString('zh-CN')}
+                        </span>
+                      </p>
                     ) : null}
+                    <QaIssueList issues={enableQa && result && qaExpanded ? result.qa.issues : []} />
 
                     {/* 操作 */}
                     <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -1175,6 +1298,8 @@ interface FullDocTabProps {
   onExportBilingualHtml: () => void;
   onJumpToPage: (pageNumber: number) => void;
   onSelectParagraph: (p: ExtractedParagraph) => void;
+  /** 提供时在页头渲染「逐段排版视图」入口。 */
+  onOpenInterleavedView?: () => void;
 }
 
 function FullDocTabView({
@@ -1196,6 +1321,7 @@ function FullDocTabView({
   onExportBilingualHtml,
   onJumpToPage,
   onSelectParagraph,
+  onOpenInterleavedView,
 }: FullDocTabProps) {
   const barFill =
     progress.status === 'error'
@@ -1215,6 +1341,14 @@ function FullDocTabView({
         className="flex shrink-0 flex-col gap-2 border-b px-2.5 py-2"
         style={{ borderColor: 'var(--vp-border-soft)' }}
       >
+        {/* 页头：逐段排版入口 + 任务状态 */}
+        <div className="flex flex-wrap items-center justify-between gap-1.5">
+          <p className="vp-text-muted text-[10px] font-semibold tracking-wide uppercase">全篇任务</p>
+          {onOpenInterleavedView ? (
+            <InterleavedViewButton onOpen={onOpenInterleavedView} />
+          ) : null}
+        </div>
+
         {/* 任务控制 */}
         <div className="grid grid-cols-2 gap-1.5 sm:grid-cols-4">
           <ActionButton
@@ -1391,31 +1525,41 @@ function FullDocTabView({
                           className="border-b last:border-b-0"
                           style={{ borderColor: 'var(--vp-border-soft)' }}
                         >
-                          <button
-                            type="button"
+                          {/* 整段作为可点击区域，但内部保留块级排版（原文 → 译文） */}
+                          <div
+                            role="button"
+                            tabIndex={0}
+                            aria-label={`${paragraphLabel(paragraph)}，${KIND_LABEL[paragraph.kind]}${
+                              result ? '' : '，未翻译'
+                            }`}
                             onClick={() => {
                               onSelectParagraph(paragraph);
                               onJumpToPage(paragraph.pageNumber);
                             }}
-                            className="flex w-full items-start gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--vp-surface-2)]"
+                            onKeyDown={(event) => {
+                              if (event.key === 'Enter' || event.key === ' ') {
+                                event.preventDefault();
+                                onSelectParagraph(paragraph);
+                                onJumpToPage(paragraph.pageNumber);
+                              }
+                            }}
+                            className="flex w-full cursor-pointer items-start gap-2 px-2.5 py-1.5 text-left transition-colors hover:bg-[var(--vp-surface-2)]"
                           >
                             <span className="vp-text-muted vp-tabular mt-0.5 w-4 shrink-0 font-mono text-[10px]">
                               {paragraph.indexOnPage + 1}
                             </span>
-                            <span className="min-w-0 flex-1">
-                              <span className="vp-text-muted block text-[11px] leading-snug">
-                                {truncate(paragraph.text, 120)}
-                              </span>
-                              {result ? (
-                                <span className="mt-0.5 block text-[12px] leading-snug">
-                                  {truncate(result.translatedText, 160)}
-                                </span>
-                              ) : (
-                                <span className="vp-text-muted mt-0.5 block text-[11px] leading-snug italic">
-                                  未翻译
-                                </span>
-                              )}
-                            </span>
+                            <div className="min-w-0 flex-1">
+                              <ParagraphInterleavedBlock
+                                paragraph={paragraph}
+                                result={result}
+                                busy={false}
+                              />
+                              {!result ? (
+                                <p className="vp-text-muted mt-0.5 text-[10.5px] leading-snug italic">
+                                  未翻译 · 点击跳转到该页
+                                </p>
+                              ) : null}
+                            </div>
                             {result ? (
                               <span
                                 className="vp-chip vp-tabular mt-0.5 shrink-0 px-1 text-[10px] font-semibold"
@@ -1424,7 +1568,7 @@ function FullDocTabView({
                                 {result.qa.score}
                               </span>
                             ) : null}
-                          </button>
+                          </div>
                         </li>
                       );
                     })}

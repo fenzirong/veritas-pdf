@@ -182,7 +182,7 @@ export interface TextSelectionInfo {
 
 export type SidebarTab = 'library' | 'thumbnails' | 'outline' | 'bookmarks' | 'annotations' | 'glossary' | 'vocab';
 export type RightPanelTab = 'paragraph' | 'fulldoc' | 'assistant' | 'mindmap' | 'citations' | 'qa';
-export type ReaderViewMode = 'single' | 'bilingual-side' | 'bilingual-overlay';
+export type ReaderViewMode = 'single' | 'bilingual-side' | 'bilingual-overlay' | 'bilingual-interleaved';
 export type PdfCanvasFilter = 'none' | 'dark-invert' | 'sepia' | 'high-contrast';
 export type PageLayoutMode = 'single-page' | 'two-page-spread';
 export type CitationStyle = 'bibtex' | 'gbt7714' | 'apa' | 'ieee';

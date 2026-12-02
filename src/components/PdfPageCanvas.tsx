@@ -44,6 +44,7 @@ import type {
   InkPoint,
   InkStroke,
   NormalizedRect,
+  ParagraphKind,
   ParagraphTranslationResult,
   PdfAnnotation,
   PdfCanvasFilter,
@@ -438,10 +439,255 @@ function buildContextWindow(pageText: string, selectedText: string): string {
   return pageText.slice(start, end).trim();
 }
 
-function qaBadgeClasses(qa: TranslationQAReport): string {
+/**
+ * QA 徽章配色。
+ * - `paper`：浅色纸面（旧版浮层卡片）用。
+ * - `on-card`：夜间半透明译文卡（深底）用，保证 9px 徽章仍有足够对比度。
+ */
+function qaBadgeClasses(qa: TranslationQAReport, tone: 'paper' | 'on-card' = 'paper'): string {
+  if (tone === 'on-card') {
+    return qa.passed
+      ? 'bg-emerald-400/15 text-emerald-200 ring-emerald-300/30'
+      : 'bg-rose-400/15 text-rose-200 ring-rose-300/35';
+  }
   return qa.passed
     ? 'bg-emerald-500/15 text-emerald-700 ring-emerald-500/30 dark:text-emerald-300'
     : 'bg-rose-500/15 text-rose-700 ring-rose-500/30 dark:text-rose-300';
+}
+
+/* -------------------------------------------------------------------------- */
+/* Inline (under-paragraph) translation cards                                 */
+/* -------------------------------------------------------------------------- */
+
+/**
+ * 段落内联译文的布局。核心目标：**原文绝不被遮挡**。
+ * 卡片顶边永远锚在 `bbox.y + bbox.height + gap`，只在水平方向复用段落栏宽，
+ * 因此视觉上读起来就是「原文下面紧跟一行译文」，与 Immersive Translate /
+ * PDFMathTranslate 的段落对照一致。
+ */
+
+/** 卡片顶边相对段落底边的下移量（归一化页面高度） */
+const CARD_BELOW_GAP = 0.004;
+/** 同列相邻卡片之间的最小垂直缝隙 */
+const CARD_STACK_GAP = 0.006;
+/** 卡片最小宽度：极窄 bbox（脚注、图注）也要读得出来 */
+const CARD_MIN_WIDTH = 0.22;
+/** 卡片右边界安全线：`left + width` 不得超过 98% */
+const CARD_MAX_RIGHT = 0.98;
+/** 折叠态最多显示的行数 */
+const CARD_CLAMP_LINES = 4;
+/** 折叠态估算高度的上限，防止长译文一次糊住下半页 */
+const CARD_COLLAPSED_MAX_HEIGHT = 0.34;
+/** 估算高度的下限（空译文 / 一行） */
+const CARD_MIN_HEIGHT = 0.018;
+/** 允许触底的顶边：超出则底部轻微溢出页面（靠阴影托住），不再往上压原文 */
+const CARD_MAX_TOP = 0.96;
+/** 卡片左右内边距 + 左侧 2px 分隔条的像素合计 */
+const CARD_HORIZONTAL_CHROME_PX = 20;
+/** 卡片头部行 + 上下内边距的像素合计 */
+const CARD_VERTICAL_CHROME_PX = 26;
+/** 页面尺寸未知时（首帧）用于估算的兜底 A4 像素高度 */
+const CARD_FALLBACK_PAGE_HEIGHT_PX = 792;
+/** 页面尺寸未知时的兜底卡片宽度 */
+const CARD_FALLBACK_WIDTH_PX = 180;
+
+interface TranslationCardTypography {
+  /** 估算换行用的字号（px），与 `textClass` 保持一致 */
+  fontPx: number;
+  /** 估算换行用的行高（px） */
+  lineHeightPx: number;
+  /** 译文正文的排版类名 */
+  textClass: string;
+  /** 左上角来源标签的排版类名 */
+  labelClass: string;
+}
+
+/** 按 `paragraph.kind` 缩放排版：标题加重、图表注/脚注收紧、正文常规可读 */
+const CARD_TYPOGRAPHY: Record<ParagraphKind, TranslationCardTypography> = {
+  heading: {
+    fontPx: 12.5,
+    lineHeightPx: 18,
+    textClass: 'text-[12.5px] font-semibold leading-[1.45] tracking-[0.005em] text-slate-50',
+    labelClass: 'text-[9px] font-bold uppercase tracking-[0.14em] text-indigo-300',
+  },
+  list: {
+    fontPx: 11.5,
+    lineHeightPx: 17,
+    textClass: 'text-[11.5px] leading-[1.5] text-slate-100',
+    labelClass: 'text-[9px] font-semibold uppercase tracking-[0.12em] text-indigo-300/90',
+  },
+  body: {
+    fontPx: 11.5,
+    lineHeightPx: 17,
+    textClass: 'text-[11.5px] leading-[1.55] text-slate-100',
+    labelClass: 'text-[9px] font-semibold uppercase tracking-[0.12em] text-indigo-300/90',
+  },
+  formula: {
+    fontPx: 11,
+    lineHeightPx: 16,
+    textClass: 'font-mono text-[11px] leading-[1.45] text-slate-100',
+    labelClass: 'text-[9px] font-semibold uppercase tracking-[0.12em] text-indigo-300/90',
+  },
+  caption: {
+    fontPx: 10.5,
+    lineHeightPx: 15,
+    textClass: 'text-[10.5px] leading-[1.45] text-slate-200/90',
+    labelClass: 'text-[8.5px] font-semibold uppercase tracking-[0.1em] text-indigo-300/80',
+  },
+  footnote: {
+    fontPx: 10,
+    lineHeightPx: 14,
+    textClass: 'text-[10px] leading-[1.4] text-slate-300/85',
+    labelClass: 'text-[8px] font-semibold uppercase tracking-[0.1em] text-indigo-300/70',
+  },
+};
+
+const KIND_LABELS: Record<ParagraphKind, string> = {
+  heading: '标题',
+  body: '正文',
+  caption: '图表注',
+  footnote: '脚注',
+  formula: '公式',
+  list: '列表',
+};
+
+function resolveCardTypography(kind: ParagraphKind | undefined): TranslationCardTypography {
+  return (kind && CARD_TYPOGRAPHY[kind]) || CARD_TYPOGRAPHY.body;
+}
+
+function resolveKindLabel(kind: ParagraphKind | undefined): string {
+  return (kind && KIND_LABELS[kind]) || KIND_LABELS.body;
+}
+
+/**
+ * 估算视觉长度：CJK / 全角按 1 个字号宽，拉丁字母约 0.56，空格 0.28。
+ * 只用于「行数 → 高度」的布局推挤，不需要和最终渲染像素完全一致。
+ */
+function textVisualLength(text: string): number {
+  let total = 0;
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0;
+    if (code >= 0x2e80) total += 1;
+    else if (char === ' ') total += 0.28;
+    else total += 0.56;
+  }
+  return total;
+}
+
+/** 译文在给定像素宽度下的估算行数（未做 clamp） */
+function estimateTranslationLines(
+  text: string,
+  widthNorm: number,
+  pageWidthPx: number,
+  fontPx: number,
+): number {
+  if (!text.trim()) return 1;
+  const cardWidthPx = widthNorm * (pageWidthPx > 0 ? pageWidthPx : CARD_FALLBACK_WIDTH_PX * 2);
+  const usablePx = Math.max(cardWidthPx - CARD_HORIZONTAL_CHROME_PX, 40);
+  const perLine = Math.max(usablePx / fontPx, 1);
+  return Math.max(1, Math.ceil(textVisualLength(text) / perLine));
+}
+
+/** 折叠态卡片的归一化估算高度（同列防叠推挤用） */
+function estimateCardHeightNorm(
+  lines: number,
+  pageHeightPx: number,
+  lineHeightPx: number,
+): number {
+  const visibleLines = Math.min(lines, CARD_CLAMP_LINES);
+  const heightPx = visibleLines * lineHeightPx + CARD_VERTICAL_CHROME_PX;
+  const basis = pageHeightPx > 0 ? pageHeightPx : CARD_FALLBACK_PAGE_HEIGHT_PX;
+  return clamp(heightPx / basis, CARD_MIN_HEIGHT, CARD_COLLAPSED_MAX_HEIGHT);
+}
+
+/** 一张已定位的内联译文卡片（几何全部完成，渲染层零计算） */
+interface InlineTranslationCardLayout {
+  paragraph: ExtractedParagraph;
+  result: ParagraphTranslationResult;
+  /** 卡片左边界 0–1 */
+  left: number;
+  /** 卡片顶边 0–1，恒 >= 段落底边 */
+  top: number;
+  /** 卡片宽度 0–1，`left + width <= 0.98` */
+  width: number;
+  /** 估算行数（未 clamp），决定是否显示「展开全部」 */
+  lines: number;
+  /** 折叠态估算高度 0–1 */
+  estimatedHeight: number;
+  /** 是否被同列上一张卡片推开（而非紧贴段落底边） */
+  nudged: boolean;
+  /** 卡片是否在页面底部轻微溢出 */
+  overflowsBottom: boolean;
+}
+
+/**
+ * 把 `visibleTranslations` 排成「每段原文正下方」的卡片布局。
+ *
+ * 排序按阅读顺序（先 y 后 x），同一 `paragraph.column` 维护一条底部游标：
+ * 下一张卡片的顶边不得高于上一张卡片的估算底边 + 缝隙，于是密集段落里的
+ * 连续译文会依次向下错开而不是盲目叠成一坨；每列游标互相独立，
+ * 双栏排版互不干扰。
+ */
+function buildInlineTranslationLayouts(
+  entries: readonly { paragraph: ExtractedParagraph; result: ParagraphTranslationResult }[],
+  pageWidthPx: number,
+  pageHeightPx: number,
+): InlineTranslationCardLayout[] {
+  const ordered = [...entries].sort(
+    (a, b) => a.paragraph.bbox.y - b.paragraph.bbox.y || a.paragraph.bbox.x - b.paragraph.bbox.x,
+  );
+
+  /** 每列上一张卡片的底边（归一化页面高度） */
+  const columnCursors = new Map<number, number>();
+  const layouts: InlineTranslationCardLayout[] = [];
+
+  for (const { paragraph, result } of ordered) {
+    // 水平：贴着段落所在栏，最小 22% 宽，右侧收在 98% 以内
+    const rawWidth = Math.max(paragraph.bbox.width, CARD_MIN_WIDTH);
+    const left = clamp(paragraph.bbox.x, 0, Math.max(0, CARD_MAX_RIGHT - rawWidth));
+    const width = Math.min(rawWidth, CARD_MAX_RIGHT - left);
+
+    const typography = resolveCardTypography(paragraph.kind);
+    const lines = estimateTranslationLines(
+      result.translatedText ?? '',
+      width,
+      pageWidthPx,
+      typography.fontPx,
+    );
+    const estimatedHeight = estimateCardHeightNorm(lines, pageHeightPx, typography.lineHeightPx);
+
+    // 垂直：锚在段落底边之下 —— top 永远 >= bbox.y + bbox.height，绝不盖住原文
+    const anchorTop = clamp01(paragraph.bbox.y + paragraph.bbox.height + CARD_BELOW_GAP);
+    const columnKey = Number.isFinite(paragraph.column) ? paragraph.column : 0;
+    const previousBottom = columnCursors.get(columnKey);
+
+    let top = anchorTop;
+    if (previousBottom !== undefined && top < previousBottom + CARD_STACK_GAP) {
+      top = previousBottom + CARD_STACK_GAP;
+    }
+    const nudged = top > anchorTop + 1e-6;
+
+    // 页面框内兜底：锚点本身已贴底时允许底部轻微溢出（有阴影托住），
+    // 否则把被推开的卡片压回安全线内，避免整张掉出纸面。
+    if (anchorTop <= CARD_MAX_TOP) top = Math.min(top, CARD_MAX_TOP);
+
+    const overflowsBottom = top + estimatedHeight > 1;
+    columnCursors.set(columnKey, top + estimatedHeight);
+
+    layouts.push({
+      paragraph,
+      result,
+      left,
+      top,
+      width,
+      lines,
+      estimatedHeight,
+      nudged,
+      overflowsBottom,
+    });
+  }
+
+  return layouts;
 }
 
 /* -------------------------------------------------------------------------- */
@@ -1020,6 +1266,15 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
       }
     : undefined;
 
+  /**
+   * 内联译文的最终几何。锚在每段原文正下方，同列依次向下错开；
+   * 页面尺寸参与高度估算，因此缩放后推挤量依然贴合真实像素。
+   */
+  const inlineTranslationLayouts = useMemo(
+    () => buildInlineTranslationLayouts(visibleTranslations, canvasWidth, canvasHeight),
+    [canvasWidth, canvasHeight, visibleTranslations],
+  );
+
   return (
     <div className="flex w-full justify-center">
       <div className="relative">
@@ -1200,49 +1455,14 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
                 });
               })}
 
-              {visibleTranslations.map(({ paragraph, result }) => {
-                const width = Math.min(Math.max(paragraph.bbox.width, 0.34), 0.98);
-                const left = clamp(paragraph.bbox.x, 0, 0.98 - width);
-                const below = paragraph.bbox.y + paragraph.bbox.height;
-                // 页面下方留给卡片的空间不够时，改为覆盖在段落上，避免被裁切。
-                const placeBelow = below <= 0.62;
-                const top = placeBelow
-                  ? clamp(below, 0, 0.98)
-                  : clamp(paragraph.bbox.y, 0, 0.98);
-                return (
-                  <div
-                    key={`tr-${paragraph.id}`}
-                    className="pointer-events-auto absolute max-h-[45%] overflow-auto rounded-md border border-sky-300/60 bg-white/95 p-2 text-[11px] leading-snug text-slate-700 shadow-lg ring-1 ring-sky-500/10 backdrop-blur-sm dark:border-sky-700/60 dark:bg-slate-900/95 dark:text-slate-200"
-                    style={{
-                      left: `${left * 100}%`,
-                      top: `${top * 100}%`,
-                      width: `${width * 100}%`,
-                      transform: placeBelow ? 'translateY(3px)' : 'none',
-                    }}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      onSelectParagraph(paragraph);
-                    }}
-                  >
-                    <div className="mb-1 flex items-center justify-between gap-2">
-                      <span className="truncate text-[10px] font-semibold uppercase tracking-wide text-sky-600 dark:text-sky-400">
-                        {paragraph.kind} · 译
-                      </span>
-                      <span
-                        className={`shrink-0 rounded-full px-1.5 py-px text-[9px] font-semibold ring-1 ${qaBadgeClasses(result.qa)}`}
-                      >
-                        QA {result.qa.score}
-                      </span>
-                    </div>
-                    <p className="whitespace-pre-wrap">{result.translatedText}</p>
-                    {result.notes ? (
-                      <p className="mt-1 text-[10px] italic text-slate-500 dark:text-slate-400">
-                        {result.notes}
-                      </p>
-                    ) : null}
-                  </div>
-                );
-              })}
+              {inlineTranslationLayouts.map((layout) => (
+                <InlineTranslationCard
+                  key={`tr-${layout.paragraph.id}`}
+                  layout={layout}
+                  selected={layout.paragraph.id === selectedParagraphId}
+                  onSelect={onSelectParagraph}
+                />
+              ))}
             </div>
 
             {/* 30 — translate affordance on the hovered paragraph */}
@@ -1358,6 +1578,111 @@ export function PdfPageCanvas(props: PdfPageCanvasProps): ReactElement {
 /* -------------------------------------------------------------------------- */
 /* Sub-components                                                             */
 /* -------------------------------------------------------------------------- */
+
+interface InlineTranslationCardProps {
+  layout: InlineTranslationCardLayout;
+  selected: boolean;
+  onSelect: (paragraph: ExtractedParagraph) => void;
+}
+
+/**
+ * 原文正下方的译文卡（Immersive Translate / PDFMathTranslate 风格）。
+ *
+ * - 位置完全由 `buildInlineTranslationLayouts` 给定，组件本身不做几何计算，
+ *   因此缩放、旋转都只是父容器的百分比换算，不会这里重排。
+ * - 默认折叠到 4 行，长译文不会糊住下面的段落；点一次展开即可读全文。
+ * - 左侧 2px 靛蓝细边 + 半透明深底，压在纸面上仍有「旁批」的轻量感。
+ */
+function InlineTranslationCard({
+  layout,
+  selected,
+  onSelect,
+}: InlineTranslationCardProps): ReactElement {
+  const { paragraph, result, left, top, width, lines, nudged, overflowsBottom } = layout;
+  const [expanded, setExpanded] = useState(false);
+  const typography = resolveCardTypography(paragraph.kind);
+  const canExpand = lines > CARD_CLAMP_LINES;
+
+  return (
+    <div
+      role="group"
+      data-inline-translation={paragraph.id}
+      data-nudged={nudged || undefined}
+      aria-label={`${resolveKindLabel(paragraph.kind)}译文`}
+      title={`${paragraph.kind} · ${result.provider}${result.cached ? ' · 缓存' : ''}`}
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.stopPropagation();
+        onSelect(paragraph);
+      }}
+      className={[
+        'pointer-events-auto absolute cursor-pointer rounded-r-[4px] border-l-2 border-indigo-400',
+        'bg-slate-950/88 backdrop-blur-xs text-slate-100',
+        'ring-1 transition-shadow duration-150',
+        selected
+          ? 'ring-indigo-300/60'
+          : 'ring-white/[0.06] hover:ring-indigo-300/30',
+        // 溢出页面底部时用更长的投影托住，读起来像一张轻轻压在纸外的旁批
+        overflowsBottom
+          ? 'shadow-[0_10px_26px_-8px_rgba(2,6,23,0.72)]'
+          : 'shadow-[0_2px_6px_rgba(2,6,23,0.32),0_10px_22px_-12px_rgba(2,6,23,0.5)]',
+      ].join(' ')}
+      style={{
+        left: `${left * 100}%`,
+        top: `${top * 100}%`,
+        width: `${width * 100}%`,
+        zIndex: expanded ? 30 : selected ? 20 : 10,
+      }}
+    >
+      <div className="flex items-center gap-1.5 px-2 pb-0.5 pt-1">
+        <span className={['shrink-0', typography.labelClass].join(' ')}>
+          {resolveKindLabel(paragraph.kind)}
+        </span>
+        <span
+          className={[
+            'shrink-0 rounded-full px-1 py-px text-[8.5px] font-semibold leading-none ring-1',
+            qaBadgeClasses(result.qa, 'on-card'),
+          ].join(' ')}
+          title={
+            result.qa.issues.length > 0
+              ? result.qa.issues.map((issue) => issue.message).join('\n')
+              : '质检通过'
+          }
+        >
+          QA {result.qa.score}
+        </span>
+        {result.notes ? (
+          <span className="truncate text-[8.5px] italic leading-none text-slate-400">
+            {result.notes}
+          </span>
+        ) : null}
+        {canExpand ? (
+          <button
+            type="button"
+            onPointerDown={(event) => event.stopPropagation()}
+            onClick={(event) => {
+              event.stopPropagation();
+              setExpanded((previous) => !previous);
+            }}
+            className="ml-auto shrink-0 rounded-sm px-1 py-px text-[8.5px] font-medium leading-none text-indigo-200/80 transition-colors hover:bg-indigo-300/15 hover:text-indigo-100"
+          >
+            {expanded ? '收起' : '展开全部'}
+          </button>
+        ) : null}
+      </div>
+
+      <p
+        className={[
+          'whitespace-pre-wrap break-words px-2 pb-1',
+          typography.textClass,
+          expanded ? 'max-h-[38vh] overflow-y-auto' : 'line-clamp-4',
+        ].join(' ')}
+      >
+        {result.translatedText}
+      </p>
+    </div>
+  );
+}
 
 interface HoverTranslateButtonProps {
   paragraph: ExtractedParagraph | null;
