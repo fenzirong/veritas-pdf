@@ -272,8 +272,103 @@ export interface DualTranslationComparison {
   fluentResult: ParagraphTranslationResult;
 }
 
+export type BrushKind = 'fountain' | 'ballpoint' | 'dashed' | 'dotted' | 'highlighter';
+export type ShapeKind = 'rect' | 'ellipse' | 'line' | 'arrow';
+export type MarginPaperPattern = 'blank' | 'grid' | 'dots' | 'ruled';
+export type StudyTapeStyle = 'grid-blue' | 'warm-yellow' | 'sage-green' | 'slate-mask';
+
+export interface PdfMarginConfig {
+  /** Extra margin ratios relative to PDF page dimensions (0..0.6) */
+  top: number;
+  right: number;
+  bottom: number;
+  left: number;
+  pattern: MarginPaperPattern;
+}
+
+export interface NoteLayer {
+  id: string;
+  name: string;
+  visible: boolean;
+  locked: boolean;
+  order: number;
+}
+
+export interface PenPreset {
+  id: string;
+  name: string;
+  brush: BrushKind;
+  color: string;
+  width: number;
+  opacity: number;
+}
+
+export interface StudyTape {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  layerId: string;
+  rect: NormalizedRect;
+  style: StudyTapeStyle;
+  revealed: boolean;
+  label?: string;
+  createdAt: number;
+}
+
+export interface CanvasShape {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  layerId: string;
+  kind: ShapeKind;
+  rect: NormalizedRect;
+  color: string;
+  width: number;
+  createdAt: number;
+}
+
+export interface CanvasTextBox {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  layerId: string;
+  x: number;
+  y: number;
+  width: number;
+  text: string;
+  color: string;
+  fontSize: number;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface CanvasSticker {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  layerId: string;
+  x: number;
+  y: number;
+  stickerId: string;
+  emoji: string;
+  label: string;
+  scale: number;
+  createdAt: number;
+}
+
+export interface AudioMemo {
+  id: string;
+  docId: string;
+  pageNumber: number;
+  title: string;
+  durationSec: number;
+  dataUrl: string;
+  mimeType: string;
+  createdAt: number;
+}
+
 export interface InkPoint {
-  /** Normalized [0, 1] page coordinates */
+  /** Normalized [0, 1] page/canvas coordinates */
   x: number;
   y: number;
 }
@@ -283,9 +378,11 @@ export interface InkStroke {
   docId: string;
   pageNumber: number;
   color: string;
-  /** Stroke width as fraction of page width or px at scale 1 */
+  /** Stroke width as px at scale 1 */
   width: number;
   opacity: number;
+  brush?: BrushKind;
+  layerId?: string;
   points: InkPoint[];
   createdAt: number;
 }
@@ -379,6 +476,14 @@ export interface FeatureFlags {
   cloudSync: boolean;
   vocabularyBook: boolean;
   autoScroll: boolean;
+  /** StarNote signature note-taking features */
+  studyTape: boolean;
+  pdfMarginExpand: boolean;
+  noteLayers: boolean;
+  laserPointer: boolean;
+  lassoAndShapes: boolean;
+  audioNotes: boolean;
+  stickers: boolean;
 }
 
 export interface AppSettings {

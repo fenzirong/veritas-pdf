@@ -35,6 +35,17 @@ const OTHER_DOC = 'doc_other';
 
 const FLAG_KEYS = Object.keys(DEFAULT_FEATURE_FLAGS) as (keyof FeatureFlags)[];
 
+/** The seven StarNote switches added on top of the original 22 modules. */
+const STARMOTE_FLAG_KEYS = [
+  'studyTape',
+  'pdfMarginExpand',
+  'noteLayers',
+  'laserPointer',
+  'lassoAndShapes',
+  'audioNotes',
+  'stickers',
+] as (keyof FeatureFlags)[];
+
 function makeStroke(overrides: Partial<InkStroke> = {}): InkStroke {
   return {
     id: 'stroke_1',
@@ -74,12 +85,12 @@ beforeEach(() => {
 /* -------------------------------------------------------------------------- */
 
 describe('featureFlags', () => {
-  it('exposes all 22 flags in DEFAULT_FEATURE_FLAGS, all enabled', () => {
-    expect(FLAG_KEYS).toHaveLength(22);
+  it('exposes all 29 flags in DEFAULT_FEATURE_FLAGS, all enabled', () => {
+    expect(FLAG_KEYS).toHaveLength(29);
     for (const key of FLAG_KEYS) {
       expect(DEFAULT_FEATURE_FLAGS[key]).toBe(true);
     }
-    expect(countEnabledFeatures(DEFAULT_FEATURE_FLAGS)).toBe(22);
+    expect(countEnabledFeatures(DEFAULT_FEATURE_FLAGS)).toBe(29);
   });
 
   it('registers the cloud sync / vocabulary book / auto scroll trio', () => {
@@ -100,6 +111,39 @@ describe('featureFlags', () => {
     }
   });
 
+  it('registers the seven StarNote switches under the study category', () => {
+    expect(STARMOTE_FLAG_KEYS).toHaveLength(7);
+
+    for (const key of STARMOTE_FLAG_KEYS) {
+      expect(FLAG_KEYS).toContain(key);
+      expect(DEFAULT_FEATURE_FLAGS[key]).toBe(true);
+
+      const matches = FEATURE_CATALOG.filter((meta) => meta.key === key);
+      expect(matches).toHaveLength(1);
+
+      const [meta] = matches;
+      expect(meta.category).toBe('study');
+      expect(meta.label.trim().length).toBeGreaterThan(0);
+      expect(meta.description.trim().length).toBeGreaterThan(0);
+      expect(meta.label).toMatch(/[\u4e00-\u9fa5]/u);
+
+      expect(FEATURE_PRESETS.all.flags[key]).toBe(true);
+      expect(FEATURE_PRESETS.minimal.flags[key]).toBe(false);
+    }
+  });
+
+  it('gives every StarNote switch a distinct descriptive label', () => {
+    const labels = STARMOTE_FLAG_KEYS.map(
+      (key) => FEATURE_CATALOG.find((meta) => meta.key === key)?.label ?? '',
+    );
+
+    expect(new Set(labels).size).toBe(STARMOTE_FLAG_KEYS.length);
+    for (const label of labels) {
+      expect(label.length).toBeGreaterThanOrEqual(2);
+      expect(label).not.toBe('功能');
+    }
+  });
+
   it('covers every DEFAULT_FEATURE_FLAGS key in FEATURE_CATALOG exactly once', () => {
     const catalogKeys = FEATURE_CATALOG.map((meta) => meta.key);
 
@@ -107,7 +151,7 @@ describe('featureFlags', () => {
       expect(catalogKeys).toContain(key);
     }
     expect(new Set(catalogKeys).size).toBe(catalogKeys.length);
-    expect(catalogKeys).toHaveLength(22);
+    expect(catalogKeys).toHaveLength(29);
   });
 
   it('gives every catalog entry a non-empty Chinese label and description', () => {
@@ -128,7 +172,8 @@ describe('featureFlags', () => {
 
     expect(minimal).toBeLessThan(academic);
     expect(academic).toBeLessThan(all);
-    expect(all).toBe(22);
+    expect(minimal).toBe(4);
+    expect(all).toBe(29);
   });
 
   it('keeps the minimal preset to the four distraction-free flags', () => {
@@ -157,6 +202,7 @@ describe('featureFlags', () => {
       'cloudSync',
       'vocabularyBook',
       'autoScroll',
+      ...STARMOTE_FLAG_KEYS,
     ] as (keyof FeatureFlags)[]) {
       expect(FEATURE_PRESETS.minimal.flags[heavy]).toBe(false);
     }
@@ -188,13 +234,30 @@ describe('featureFlags', () => {
     expect(FEATURE_PRESETS.academic.flags.pomodoroTimer).toBe(false);
     expect(FEATURE_PRESETS.academic.flags.inkDrawing).toBe(false);
     expect(FEATURE_PRESETS.academic.flags.dualStyleCompare).toBe(false);
+    expect(FEATURE_PRESETS.academic.flags.bilingualTts).toBe(false);
+  });
+
+  it('ships the StarNote note-taking core inside the academic preset', () => {
+    for (const key of [
+      'noteLayers',
+      'pdfMarginExpand',
+      'studyTape',
+      'lassoAndShapes',
+    ] as (keyof FeatureFlags)[]) {
+      expect(FEATURE_PRESETS.academic.flags[key]).toBe(true);
+    }
+
+    // Presentation / capture extras stay out of the focused reading preset.
+    for (const key of ['laserPointer', 'audioNotes', 'stickers'] as (keyof FeatureFlags)[]) {
+      expect(FEATURE_PRESETS.academic.flags[key]).toBe(false);
+    }
   });
 
   it('describes every preset with a label and description', () => {
     for (const key of ['minimal', 'academic', 'all'] as const) {
       expect(FEATURE_PRESETS[key].label.trim().length).toBeGreaterThan(0);
       expect(FEATURE_PRESETS[key].description.trim().length).toBeGreaterThan(0);
-      expect(Object.keys(FEATURE_PRESETS[key].flags)).toHaveLength(22);
+      expect(Object.keys(FEATURE_PRESETS[key].flags)).toHaveLength(29);
     }
   });
 
@@ -211,7 +274,7 @@ describe('featureFlags', () => {
     expect(resolved.inkDrawing).toBe(false);
     expect(resolved.annotations).toBe(true);
     expect(resolved.screenshotClip).toBe(true);
-    expect(countEnabledFeatures(resolved)).toBe(20);
+    expect(countEnabledFeatures(resolved)).toBe(27);
 
     // The defaults object itself must stay untouched.
     expect(DEFAULT_FEATURE_FLAGS.mindMap).toBe(true);
@@ -222,6 +285,7 @@ describe('featureFlags', () => {
 
     expect(resolved.annotations).toBe(true);
     expect(resolved.mindMap).toBe(false);
+    expect(resolved.studyTape).toBe(false);
   });
 
   it('ignores non-boolean values smuggled in from persisted settings', () => {

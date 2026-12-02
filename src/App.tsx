@@ -42,6 +42,10 @@ import type {
   AnnotationColor,
   AnnotationType,
   AppSettings,
+  AudioMemo,
+  CanvasShape,
+  CanvasSticker,
+  CanvasTextBox,
   DocumentQAMessage,
   DualTranslationComparison,
   ExtractedParagraph,
@@ -50,6 +54,7 @@ import type {
   GlossaryEntry,
   InkStroke,
   NormalizedRect,
+  NoteLayer,
   OutlineItem,
   PageLayoutMode,
   PaperDigest,
@@ -59,11 +64,16 @@ import type {
   PdfCanvasFilter,
   PdfDocumentMeta,
   PdfImageClip,
+  PdfMarginConfig,
+  PenPreset,
   ReaderViewMode,
   ReadingStats,
   RightPanelTab,
   SearchMatch,
+  ShapeKind,
   SidebarTab,
+  StudyTape,
+  StudyTapeStyle,
   SyncConfig,
   TextSelectionInfo,
   TranslationConfig,
@@ -116,6 +126,37 @@ import {
 import { createSampleAcademicPdf } from './services/samplePdfGenerator';
 import { resolveFeatureFlags } from './services/featureFlags';
 import {
+  ACADEMIC_STICKERS,
+  DEFAULT_MARGIN_CONFIG,
+  addNoteLayer,
+  deleteAudioMemo,
+  deleteCanvasShape,
+  deleteCanvasSticker,
+  deleteCanvasTextBox,
+  deleteNoteLayer,
+  deleteStudyTape,
+  listAudioMemos,
+  listCanvasShapes,
+  listCanvasStickers,
+  listCanvasTextBoxes,
+  listNoteLayers,
+  listPenPresets,
+  listStudyTapes,
+  loadMarginConfig,
+  moveCanvasShape,
+  moveCanvasSticker,
+  saveAudioMemo,
+  saveCanvasShape,
+  saveCanvasSticker,
+  saveCanvasTextBox,
+  saveMarginConfig,
+  saveStudyTape,
+  toggleLayerLock,
+  toggleLayerVisibility,
+  toggleStudyTapeReveal,
+  updateCanvasTextBox,
+} from './services/starnoteService';
+import {
   clearPageInkStrokes,
   deleteImageClip,
   listImageClips,
@@ -164,6 +205,10 @@ import { SettingsModal } from './components/SettingsModal';
 import { TtsPlayerBar } from './components/TtsPlayerBar';
 import { ShortcutsModal } from './components/ShortcutsModal';
 import { PomodoroWidget } from './components/PomodoroWidget';
+import { StarNoteToolbar } from './components/StarNoteToolbar';
+import type { AcademicSticker } from './components/StarNoteToolbar';
+import { LayersMarginPopover } from './components/LayersMarginPopover';
+import { AudioNotesDrawer } from './components/AudioNotesDrawer';
 
 /** 画布工具：与 `PdfPageCanvas` 的 `PdfPageTool` 共享同一份联合类型。 */
 type ReaderTool = PdfPageTool;
@@ -241,8 +286,36 @@ const TOOL_FEATURE: Record<ReaderTool, keyof FeatureFlags | null> = {
   area: 'annotations',
   note: 'annotations',
   ink: 'inkDrawing',
+  eraser: 'inkDrawing',
+  lasso: 'lassoAndShapes',
+  tape: 'studyTape',
+  shape: 'lassoAndShapes',
+  textbox: 'lassoAndShapes',
+  sticker: 'stickers',
+  laser: 'laserPointer',
   clip: 'screenshotClip',
 };
+
+/** StarNote 工具栏整条显示的开关集合：任一开启且非专注模式就渲染。 */
+const STARNOTE_FEATURE_KEYS: readonly (keyof FeatureFlags)[] = [
+  'inkDrawing',
+  'lassoAndShapes',
+  'studyTape',
+  'stickers',
+  'laserPointer',
+  'noteLayers',
+  'pdfMarginExpand',
+  'audioNotes',
+];
+
+/** 激光笔轨迹淡出时长（ms）；画布侧缺省值与此一致。 */
+const STARNOTE_LASER_DURATION_MS = 1500;
+/** 默认背书胶带样式：蓝格胶带，与 `StudyTapeStyle` 的缺省值一致。 */
+const STARNOTE_DEFAULT_TAPE_STYLE: StudyTapeStyle = 'grid-blue';
+/** 默认图形种类：矩形。 */
+const STARNOTE_DEFAULT_SHAPE_KIND: ShapeKind = 'rect';
+/** 默认学术贴纸：重点 ⭐。 */
+const STARNOTE_DEFAULT_STICKER: AcademicSticker = { ...ACADEMIC_STICKERS[0] };
 
 /** 手写笔迹默认画笔属性（与标注色同名，画布侧负责映射成可绘制色值）。 */
 const INK_DEFAULT_WIDTH = 2;
@@ -535,6 +608,37 @@ export default function App(): ReactElement {
   const [autoScrollSpeed, setAutoScrollSpeed] = useState<AutoScrollSpeed>(1);
 
   /* ---------------------------------------------------------------------- */
+  /* StarNote 签名笔记栈（全部按文档持久化，见 `starnoteService`）              */
+  /* ---------------------------------------------------------------------- */
+
+  /** 多图层笔记栈（`features.noteLayers`） */
+  const [noteLayers, setNoteLayers] = useState<NoteLayer[]>([]);
+  const [activeLayerId, setActiveLayerId] = useState('');
+  /** PDF 页边留白扩页（`features.pdfMarginExpand`） */
+  const [marginConfig, setMarginConfig] = useState<PdfMarginConfig>(DEFAULT_MARGIN_CONFIG);
+  /** 笔盒（全局共享，非按文档） */
+  const [penPresets, setPenPresets] = useState<PenPreset[]>([]);
+  const [activePenId, setActivePenId] = useState('');
+  const [activePenWidth, setActivePenWidth] = useState<number>(INK_DEFAULT_WIDTH);
+  /** 背书胶带（`features.studyTape`） */
+  const [studyTapes, setStudyTapes] = useState<StudyTape[]>([]);
+  const [activeTapeStyle, setActiveTapeStyle] =
+    useState<StudyTapeStyle>(STARNOTE_DEFAULT_TAPE_STYLE);
+  /** 几何图形 / 文本框 / 贴纸（`features.lassoAndShapes` / `features.stickers`） */
+  const [canvasShapes, setCanvasShapes] = useState<CanvasShape[]>([]);
+  const [activeShapeKind, setActiveShapeKind] = useState<ShapeKind>(STARNOTE_DEFAULT_SHAPE_KIND);
+  const [canvasTextBoxes, setCanvasTextBoxes] = useState<CanvasTextBox[]>([]);
+  const [canvasStickers, setCanvasStickers] = useState<CanvasSticker[]>([]);
+  const [activeSticker, setActiveSticker] = useState<AcademicSticker>(STARNOTE_DEFAULT_STICKER);
+  /** 课堂录音（`features.audioNotes`） */
+  const [audioMemos, setAudioMemos] = useState<AudioMemo[]>([]);
+  /** 激光笔淡出时长（`features.laserPointer`） */
+  const [laserDurationMs] = useState<number>(STARNOTE_LASER_DURATION_MS);
+  /** 浮层开关：图层 / 留白弹层与录音抽屉 */
+  const [showLayersMargin, setShowLayersMargin] = useState(false);
+  const [showAudioDrawer, setShowAudioDrawer] = useState(false);
+
+  /* ---------------------------------------------------------------------- */
   /* 功能开关派生视图 & 关闭后的自动回退                                        */
   /* ---------------------------------------------------------------------- */
 
@@ -596,6 +700,21 @@ export default function App(): ReactElement {
   useEffect(() => {
     if (!features.autoScroll) setAutoScrollActive(false);
   }, [features.autoScroll]);
+
+  /* StarNote 浮层：对应能力被关掉时立刻收起，避免留下一个空弹层。 */
+  useEffect(() => {
+    if (!features.noteLayers && !features.pdfMarginExpand) setShowLayersMargin(false);
+  }, [features.noteLayers, features.pdfMarginExpand]);
+
+  useEffect(() => {
+    if (!features.audioNotes) setShowAudioDrawer(false);
+  }, [features.audioNotes]);
+
+  /** 至少一个 StarNote 能力开启 → 在顶栏下面常驻工具栏（专注 / 禅模式让位给画布）。 */
+  const starNoteToolbarVisible = useMemo(
+    () => STARNOTE_FEATURE_KEYS.some((key) => features[key]) && !zenMode,
+    [features, zenMode],
+  );
 
   /** 打开侧栏并切到指定页（桌面推侧栏，移动端拉开抽屉）。 */
   const openSidebarOn = useCallback(
@@ -726,6 +845,379 @@ export default function App(): ReactElement {
     setImageClips(listImageClips(activeDocId));
   }, [activeDocId]);
 
+  /* ---------------------------------------------------------------------- */
+  /* StarNote：按文档水合                                                     */
+  /* ---------------------------------------------------------------------- */
+
+  /* 换文档：重新水合该书的图层 / 留白 / 笔盒 / 胶带 / 图形 / 文本框 / 贴纸 / 录音 */
+  useEffect(() => {
+    if (!activeDocId) {
+      setNoteLayers([]);
+      setActiveLayerId('');
+      setMarginConfig({ ...DEFAULT_MARGIN_CONFIG });
+      setStudyTapes([]);
+      setCanvasShapes([]);
+      setCanvasTextBoxes([]);
+      setCanvasStickers([]);
+      setAudioMemos([]);
+      setShowLayersMargin(false);
+      setShowAudioDrawer(false);
+      return;
+    }
+
+    const layers = listNoteLayers(activeDocId);
+    setNoteLayers(layers);
+    setActiveLayerId((current) =>
+      layers.some((layer) => layer.id === current) ? current : (layers[0]?.id ?? ''),
+    );
+
+    setMarginConfig(loadMarginConfig(activeDocId));
+
+    /* 笔盒是全局的：默认选中第一支笔，并把笔宽对齐到该笔的出厂值 */
+    const pens = listPenPresets();
+    setPenPresets(pens);
+    const firstPen = pens[0];
+    setActivePenId(firstPen?.id ?? '');
+    setActivePenWidth(firstPen?.width ?? INK_DEFAULT_WIDTH);
+
+    setStudyTapes(listStudyTapes(activeDocId));
+    setCanvasShapes(listCanvasShapes(activeDocId));
+    setCanvasTextBoxes(listCanvasTextBoxes(activeDocId));
+    setCanvasStickers(listCanvasStickers(activeDocId));
+    setAudioMemos(listAudioMemos(activeDocId));
+  }, [activeDocId]);
+
+  /* 当前笔：笔宽单独可调，其余属性跟随选中预设 */
+  const activePen = useMemo<PenPreset | null>(
+    () => penPresets.find((pen) => pen.id === activePenId) ?? penPresets[0] ?? null,
+    [penPresets, activePenId],
+  );
+  const activeBrush = activePen?.brush ?? 'ballpoint';
+  const activePenColor = activePen?.color ?? '#1e293b';
+  const activePenOpacity = activePen?.opacity ?? 1;
+
+  const activeLayerName = useMemo(
+    () => noteLayers.find((layer) => layer.id === activeLayerId)?.name ?? '',
+    [noteLayers, activeLayerId],
+  );
+
+  /** 当前图层 id：新元素（胶带 / 图形 / 文本框 / 贴纸）一律落到这一层。 */
+  const currentLayerId = activeLayerId || noteLayers[0]?.id || 'layer-main';
+
+  const handleSelectPen = useCallback(
+    (penId: string) => {
+      setActivePenId(penId);
+      const pen = penPresets.find((entry) => entry.id === penId);
+      if (pen) setActivePenWidth(pen.width);
+    },
+    [penPresets],
+  );
+
+  /* ---------------------------- 图层 ---------------------------- */
+
+  const handleSelectLayer = useCallback((layerId: string) => setActiveLayerId(layerId), []);
+
+  const handleAddLayer = useCallback(
+    (name: string) => {
+      if (!activeDocId) return;
+      const previousIds = new Set(noteLayers.map((layer) => layer.id));
+      const next = addNoteLayer(activeDocId, name);
+      setNoteLayers(next);
+      const created = next.find((layer) => !previousIds.has(layer.id));
+      if (created) setActiveLayerId(created.id);
+    },
+    [activeDocId, noteLayers],
+  );
+
+  const handleToggleLayerVisibility = useCallback(
+    (layerId: string) => {
+      if (!activeDocId) return;
+      setNoteLayers(toggleLayerVisibility(activeDocId, layerId));
+    },
+    [activeDocId],
+  );
+
+  const handleToggleLayerLock = useCallback(
+    (layerId: string) => {
+      if (!activeDocId) return;
+      setNoteLayers(toggleLayerLock(activeDocId, layerId));
+    },
+    [activeDocId],
+  );
+
+  const handleDeleteLayer = useCallback(
+    (layerId: string) => {
+      if (!activeDocId) return;
+      const next = deleteNoteLayer(activeDocId, layerId);
+      setNoteLayers(next);
+      setActiveLayerId((current) =>
+        next.some((layer) => layer.id === current) ? current : (next[0]?.id ?? ''),
+      );
+    },
+    [activeDocId],
+  );
+
+  /* ------------------------- 留白扩页 -------------------------- */
+
+  const handleChangeMarginConfig = useCallback(
+    (config: PdfMarginConfig) => {
+      if (!activeDocId) {
+        setMarginConfig(config);
+        return;
+      }
+      setMarginConfig(saveMarginConfig(activeDocId, config));
+    },
+    [activeDocId],
+  );
+
+  /* --------------------------- 胶带 ---------------------------- */
+
+  const handleAddStudyTape = useCallback(
+    (rect: NormalizedRect, pageNumber: number) => {
+      if (!activeDocId) return;
+      const next = saveStudyTape({
+        id: makeId('tape'),
+        docId: activeDocId,
+        pageNumber,
+        layerId: currentLayerId,
+        rect,
+        style: activeTapeStyle,
+        revealed: false,
+        createdAt: Date.now(),
+      });
+      if (next.length === 0) {
+        showToast('胶带保存失败：矩形为空');
+        return;
+      }
+      setStudyTapes(next);
+    },
+    [activeDocId, currentLayerId, activeTapeStyle, showToast],
+  );
+
+  const handleToggleStudyTape = useCallback(
+    (tapeId: string) => {
+      if (!activeDocId) return;
+      setStudyTapes(toggleStudyTapeReveal(activeDocId, tapeId));
+    },
+    [activeDocId],
+  );
+
+  const handleDeleteStudyTape = useCallback(
+    (tapeId: string) => {
+      if (!activeDocId) return;
+      setStudyTapes(deleteStudyTape(activeDocId, tapeId));
+    },
+    [activeDocId],
+  );
+
+  /* ------------------------ 图形 / 文本框 ------------------------ */
+
+  const handleAddShape = useCallback(
+    (rect: NormalizedRect, kind: ShapeKind, pageNumber: number) => {
+      if (!activeDocId) return;
+      const next = saveCanvasShape({
+        id: makeId('shape'),
+        docId: activeDocId,
+        pageNumber,
+        layerId: currentLayerId,
+        kind,
+        rect,
+        color: activePenColor,
+        width: Math.max(1, Math.min(8, activePenWidth)),
+        createdAt: Date.now(),
+      });
+      if (next.length === 0) {
+        showToast('图形保存失败：矩形为空');
+        return;
+      }
+      setCanvasShapes(next);
+    },
+    [activeDocId, currentLayerId, activePenColor, activePenWidth, showToast],
+  );
+
+  const handleDeleteShape = useCallback(
+    (shapeId: string) => {
+      if (!activeDocId) return;
+      setCanvasShapes(deleteCanvasShape(activeDocId, shapeId));
+    },
+    [activeDocId],
+  );
+
+  /** 套索搬移 / 改色：逐条写回（`saveCanvasShape` 按 id 覆盖），再把全量列表回灌状态。 */
+  const handleBatchUpdateShapes = useCallback(
+    (updates: CanvasShape[]) => {
+      if (!activeDocId || updates.length === 0) return;
+      let next: CanvasShape[] = [];
+      for (const shape of updates) next = saveCanvasShape(shape);
+      if (next.length > 0) setCanvasShapes(next);
+    },
+    [activeDocId],
+  );
+
+  /** 套索搬移后把形状按位移量落盘（供未来「拖动整块」入口复用）。 */
+  const handleMoveShape = useCallback(
+    (shapeId: string, dx: number, dy: number) => {
+      if (!activeDocId) return;
+      setCanvasShapes(moveCanvasShape(activeDocId, shapeId, dx, dy));
+    },
+    [activeDocId],
+  );
+
+  const handleAddTextBox = useCallback(
+    (x: number, y: number, pageNumber: number) => {
+      if (!activeDocId) return;
+      const now = Date.now();
+      const next = saveCanvasTextBox({
+        id: makeId('box'),
+        docId: activeDocId,
+        pageNumber,
+        layerId: currentLayerId,
+        x,
+        y,
+        width: 0.32,
+        text: '',
+        color: activePenColor,
+        fontSize: 14,
+        createdAt: now,
+        updatedAt: now,
+      });
+      if (next.length === 0) {
+        showToast('文本框创建失败');
+        return;
+      }
+      setCanvasTextBoxes(next);
+    },
+    [activeDocId, currentLayerId, activePenColor, showToast],
+  );
+
+  const handleUpdateTextBox = useCallback(
+    (id: string, patch: Partial<CanvasTextBox>) => {
+      if (!activeDocId) return;
+      setCanvasTextBoxes(updateCanvasTextBox(activeDocId, id, patch));
+    },
+    [activeDocId],
+  );
+
+  const handleDeleteTextBox = useCallback(
+    (id: string) => {
+      if (!activeDocId) return;
+      setCanvasTextBoxes(deleteCanvasTextBox(activeDocId, id));
+    },
+    [activeDocId],
+  );
+
+  /* --------------------------- 贴纸 ---------------------------- */
+
+  const handleAddSticker = useCallback(
+    (x: number, y: number, pageNumber: number) => {
+      if (!activeDocId) return;
+      const next = saveCanvasSticker({
+        id: makeId('sticker'),
+        docId: activeDocId,
+        pageNumber,
+        layerId: currentLayerId,
+        x,
+        y,
+        stickerId: activeSticker.id,
+        emoji: activeSticker.emoji,
+        label: activeSticker.label,
+        scale: 1,
+        createdAt: Date.now(),
+      });
+      if (next.length === 0) {
+        showToast('贴纸保存失败');
+        return;
+      }
+      setCanvasStickers(next);
+    },
+    [activeDocId, currentLayerId, activeSticker, showToast],
+  );
+
+  const handleMoveSticker = useCallback(
+    (id: string, x: number, y: number) => {
+      if (!activeDocId) return;
+      setCanvasStickers(moveCanvasSticker(activeDocId, id, x, y));
+    },
+    [activeDocId],
+  );
+
+  const handleDeleteSticker = useCallback(
+    (id: string) => {
+      if (!activeDocId) return;
+      setCanvasStickers(deleteCanvasSticker(activeDocId, id));
+    },
+    [activeDocId],
+  );
+
+  /* ------------------------- 语音笔记 -------------------------- */
+
+  const handleSaveAudioMemo = useCallback(
+    (memo: AudioMemo) => {
+      if (!activeDocId) return;
+      const next = saveAudioMemo(memo);
+      if (next.length === 0) {
+        showToast('录音保存失败');
+        return;
+      }
+      setAudioMemos(next);
+    },
+    [activeDocId, showToast],
+  );
+
+  const handleDeleteAudioMemo = useCallback(
+    (memoId: string) => {
+      if (!activeDocId) return;
+      setAudioMemos(deleteAudioMemo(activeDocId, memoId));
+    },
+    [activeDocId],
+  );
+
+  /* ---------------------- 墨迹：擦除 / 批量 ---------------------- */
+
+  /**
+   * `inkClipService` 只导出「按页清空」与「按 id 保存单笔」，
+   * 因此整表替换 = 先清掉该页，再按顺序重放存活笔迹。
+   */
+  const replacePageInkStrokes = useCallback(
+    (docId: string, pageNumber: number, pageStrokes: InkStroke[]): InkStroke[] => {
+      let next = clearPageInkStrokes(docId, pageNumber);
+      for (const stroke of pageStrokes) next = saveInkStroke(stroke);
+      return next;
+    },
+    [],
+  );
+
+  /** 笔擦：按 id 删掉单笔并落盘（保留同页其他笔迹）。 */
+  const handleDeleteInkStroke = useCallback(
+    (strokeId: string) => {
+      if (!activeDocId) return;
+      const target = inkStrokes.find((stroke) => stroke.id === strokeId);
+      if (!target) return;
+      const survivors = inkStrokes.filter(
+        (stroke) => stroke.id !== strokeId && stroke.pageNumber === target.pageNumber,
+      );
+      setInkStrokes(replacePageInkStrokes(activeDocId, target.pageNumber, survivors));
+    },
+    [activeDocId, inkStrokes, replacePageInkStrokes],
+  );
+
+  /** 套索搬移 / 改色：把命中笔迹的新几何按页整表写回。 */
+  const handleBatchUpdateInkStrokes = useCallback(
+    (updates: InkStroke[]) => {
+      if (!activeDocId || updates.length === 0) return;
+      const pages = new Set(updates.map((stroke) => stroke.pageNumber));
+      let next = inkStrokes;
+      for (const page of pages) {
+        const merged = next
+          .filter((stroke) => stroke.pageNumber === page)
+          .map((stroke) => updates.find((entry) => entry.id === stroke.id) ?? stroke);
+        next = replacePageInkStrokes(activeDocId, page, merged);
+      }
+      setInkStrokes(next);
+    },
+    [activeDocId, inkStrokes, replacePageInkStrokes],
+  );
+
   /** 画布只接收本页笔画；其他页的笔迹留在状态里等翻回去。 */
   const pageInkStrokes = useMemo(
     () => inkStrokes.filter((stroke) => stroke.pageNumber === currentPage),
@@ -747,6 +1239,9 @@ export default function App(): ReactElement {
         width: Number.isFinite(draft.width) && draft.width > 0 ? draft.width : INK_DEFAULT_WIDTH,
         opacity: Number.isFinite(draft.opacity) ? draft.opacity : INK_DEFAULT_OPACITY,
         points: draft.points,
+        /* 画笔种类与目标图层由 StarNote 工具栏决定；旧调用方不给时由画布自行兜底 */
+        ...(draft.brush ? { brush: draft.brush } : {}),
+        layerId: draft.layerId ?? currentLayerId,
         createdAt: Date.now(),
       });
       if (next.length === 0) {
@@ -755,7 +1250,7 @@ export default function App(): ReactElement {
       }
       setInkStrokes(next);
     },
-    [activeDocId, showToast],
+    [activeDocId, currentLayerId, showToast],
   );
 
   const handleUndoInkStroke = useCallback(() => {
@@ -1514,6 +2009,44 @@ export default function App(): ReactElement {
         ? []
         : annotations.filter((a) => a.pageNumber === nextSpreadPage),
     [annotations, nextSpreadPage],
+  );
+
+  /* ---------------------------------------------------------------------- */
+  /* StarNote：按页切片（单页 / 对开右页各一份，避免整册数据灌进画布）          */
+  /* ---------------------------------------------------------------------- */
+
+  /** 左半页（单页模式即唯一一页）：只喂本页的墨迹 / 胶带 / 图形 / 文本框 / 贴纸。 */
+  const pageStarNotes = useMemo(
+    () => ({
+      inkStrokes: pageInkStrokes,
+      studyTapes: studyTapes.filter((tape) => tape.pageNumber === currentPage),
+      shapes: canvasShapes.filter((shape) => shape.pageNumber === currentPage),
+      textBoxes: canvasTextBoxes.filter((box) => box.pageNumber === currentPage),
+      stickers: canvasStickers.filter((sticker) => sticker.pageNumber === currentPage),
+    }),
+    [pageInkStrokes, studyTapes, canvasShapes, canvasTextBoxes, canvasStickers, currentPage],
+  );
+
+  /** 对开右半页：页码为 null 时全部为空，保证右页不串味。 */
+  const nextPageStarNotes = useMemo(
+    () =>
+      nextSpreadPage === null
+        ? { inkStrokes: [], studyTapes: [], shapes: [], textBoxes: [], stickers: [] }
+        : {
+            inkStrokes: inkStrokes.filter((stroke) => stroke.pageNumber === nextSpreadPage),
+            studyTapes: studyTapes.filter((tape) => tape.pageNumber === nextSpreadPage),
+            shapes: canvasShapes.filter((shape) => shape.pageNumber === nextSpreadPage),
+            textBoxes: canvasTextBoxes.filter((box) => box.pageNumber === nextSpreadPage),
+            stickers: canvasStickers.filter((sticker) => sticker.pageNumber === nextSpreadPage),
+          },
+    [
+      nextSpreadPage,
+      inkStrokes,
+      studyTapes,
+      canvasShapes,
+      canvasTextBoxes,
+      canvasStickers,
+    ],
   );
 
   /** 朗读语料：双页模式下按阅读顺序拼上右半页段落。 */
@@ -2744,6 +3277,36 @@ export default function App(): ReactElement {
         </div>
       </header>
 
+      {/* StarNote 工具栏：顶栏下方常驻，专注模式下隐藏 */}
+      {starNoteToolbarVisible && (
+        <StarNoteToolbar
+          gates={features}
+          disabled={!pdfDoc}
+          activeTool={activeTool}
+          onSelectTool={setActiveTool}
+          penPresets={penPresets}
+          activePenId={activePenId}
+          onSelectPen={handleSelectPen}
+          activePenWidth={activePenWidth}
+          onChangePenWidth={setActivePenWidth}
+          activeTapeStyle={activeTapeStyle}
+          onChangeTapeStyle={setActiveTapeStyle}
+          activeShapeKind={activeShapeKind}
+          onChangeShapeKind={setActiveShapeKind}
+          stickerLibrary={ACADEMIC_STICKERS}
+          activeSticker={activeSticker}
+          onChangeSticker={setActiveSticker}
+          activeLayerName={activeLayerName}
+          showLayersMargin={showLayersMargin}
+          onToggleLayersMargin={() => setShowLayersMargin((open) => !open)}
+          showAudioDrawer={showAudioDrawer}
+          onToggleAudioDrawer={() => setShowAudioDrawer((open) => !open)}
+          audioMemoCount={audioMemos.length}
+          onUndoInk={handleUndoInkStroke}
+          canUndoInk={pageInkStrokes.length > 0}
+        />
+      )}
+
       {/* Main Content Area */}
       <div className="relative flex min-h-0 flex-1 overflow-hidden">
         {/* Desktop Left Sidebar */}
@@ -2907,6 +3470,41 @@ export default function App(): ReactElement {
                   else setRightPanelOpen(true);
                   void runParagraphTranslation(p);
                 }}
+                /* ---------------- StarNote：墨迹 / 图层 / 留白 ---------------- */
+                inkStrokes={pageStarNotes.inkStrokes}
+                onAddInkStroke={(draft) => handleAddInkStroke(draft, currentPage)}
+                marginConfig={features.pdfMarginExpand ? marginConfig : undefined}
+                layers={features.noteLayers ? noteLayers : undefined}
+                activeLayerId={activeLayerId}
+                activeBrush={activeBrush}
+                activePenColor={activePenColor}
+                activePenWidth={activePenWidth}
+                activePenOpacity={activePenOpacity}
+                onDeleteInkStroke={handleDeleteInkStroke}
+                onBatchUpdateInkStrokes={handleBatchUpdateInkStrokes}
+                /* ---------------- StarNote：背书胶带 ---------------- */
+                studyTapes={pageStarNotes.studyTapes}
+                activeTapeStyle={activeTapeStyle}
+                onAddStudyTape={(rect) => handleAddStudyTape(rect, currentPage)}
+                onToggleTapeReveal={handleToggleStudyTape}
+                onDeleteStudyTape={handleDeleteStudyTape}
+                /* ---------------- StarNote：图形 / 文本框 / 贴纸 ---------------- */
+                shapes={pageStarNotes.shapes}
+                activeShapeKind={activeShapeKind}
+                onAddShape={(rect, kind) => handleAddShape(rect, kind, currentPage)}
+                onDeleteShape={handleDeleteShape}
+                onBatchUpdateShapes={handleBatchUpdateShapes}
+                textBoxes={pageStarNotes.textBoxes}
+                onAddTextBox={(x, y) => handleAddTextBox(x, y, currentPage)}
+                onUpdateTextBox={handleUpdateTextBox}
+                onDeleteTextBox={handleDeleteTextBox}
+                stickers={pageStarNotes.stickers}
+                activeSticker={activeSticker}
+                onAddSticker={(x, y) => handleAddSticker(x, y, currentPage)}
+                onMoveSticker={handleMoveSticker}
+                onDeleteSticker={handleDeleteSticker}
+                /* ---------------- StarNote：激光笔 ---------------- */
+                laserDurationMs={laserDurationMs}
               />
 
               {/* 双页对开：右半页（currentPage + 1） */}
@@ -2950,6 +3548,43 @@ export default function App(): ReactElement {
                     else setRightPanelOpen(true);
                     void runParagraphTranslation(p);
                   }}
+                  /* ---------------- StarNote：墨迹 / 图层 / 留白 ---------------- */
+                  inkStrokes={nextPageStarNotes.inkStrokes}
+                  onAddInkStroke={(draft) => handleAddInkStroke(draft, nextSpreadPage ?? currentPage)}
+                  marginConfig={features.pdfMarginExpand ? marginConfig : undefined}
+                  layers={features.noteLayers ? noteLayers : undefined}
+                  activeLayerId={activeLayerId}
+                  activeBrush={activeBrush}
+                  activePenColor={activePenColor}
+                  activePenWidth={activePenWidth}
+                  activePenOpacity={activePenOpacity}
+                  onDeleteInkStroke={handleDeleteInkStroke}
+                  onBatchUpdateInkStrokes={handleBatchUpdateInkStrokes}
+                  /* ---------------- StarNote：背书胶带 ---------------- */
+                  studyTapes={nextPageStarNotes.studyTapes}
+                  activeTapeStyle={activeTapeStyle}
+                  onAddStudyTape={(rect) => handleAddStudyTape(rect, nextSpreadPage ?? currentPage)}
+                  onToggleTapeReveal={handleToggleStudyTape}
+                  onDeleteStudyTape={handleDeleteStudyTape}
+                  /* ---------------- StarNote：图形 / 文本框 / 贴纸 ---------------- */
+                  shapes={nextPageStarNotes.shapes}
+                  activeShapeKind={activeShapeKind}
+                  onAddShape={(rect, kind) =>
+                    handleAddShape(rect, kind, nextSpreadPage ?? currentPage)
+                  }
+                  onDeleteShape={handleDeleteShape}
+                  onBatchUpdateShapes={handleBatchUpdateShapes}
+                  textBoxes={nextPageStarNotes.textBoxes}
+                  onAddTextBox={(x, y) => handleAddTextBox(x, y, nextSpreadPage ?? currentPage)}
+                  onUpdateTextBox={handleUpdateTextBox}
+                  onDeleteTextBox={handleDeleteTextBox}
+                  stickers={nextPageStarNotes.stickers}
+                  activeSticker={activeSticker}
+                  onAddSticker={(x, y) => handleAddSticker(x, y, nextSpreadPage ?? currentPage)}
+                  onMoveSticker={handleMoveSticker}
+                  onDeleteSticker={handleDeleteSticker}
+                  /* ---------------- StarNote：激光笔 ---------------- */
+                  laserDurationMs={laserDurationMs}
                 />
               )}
             </div>
@@ -3216,6 +3851,37 @@ export default function App(): ReactElement {
           onDownloadRemotePdf={handleDownloadRemotePdf}
           onExportFullBackup={() => void handleExportFullBackup()}
           onImportFullBackup={(json) => void handleImportFullBackup(json)}
+        />
+      )}
+
+      {/* StarNote：图层与 PDF 页边留白弹层 */}
+      {showLayersMargin && (
+        <LayersMarginPopover
+          layers={noteLayers}
+          activeLayerId={activeLayerId}
+          marginConfig={marginConfig}
+          enableLayers={features.noteLayers}
+          enableMargin={features.pdfMarginExpand}
+          onSelectLayer={handleSelectLayer}
+          onAddLayer={handleAddLayer}
+          onToggleVisibility={handleToggleLayerVisibility}
+          onToggleLock={handleToggleLayerLock}
+          onDeleteLayer={handleDeleteLayer}
+          onChangeMargin={handleChangeMarginConfig}
+          onClose={() => setShowLayersMargin(false)}
+        />
+      )}
+
+      {/* StarNote：课堂录音抽屉 */}
+      {showAudioDrawer && activeDocId && (
+        <AudioNotesDrawer
+          docId={activeDocId}
+          currentPage={currentPage}
+          memos={audioMemos}
+          onSaveMemo={handleSaveAudioMemo}
+          onDeleteMemo={handleDeleteAudioMemo}
+          onJumpToPage={(pageNumber) => setCurrentPage(pageNumber)}
+          onClose={() => setShowAudioDrawer(false)}
         />
       )}
 

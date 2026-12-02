@@ -33,7 +33,7 @@ export interface FeaturePreset {
 /* Defaults                                                                   */
 /* -------------------------------------------------------------------------- */
 
-/** Full-featured default: every one of the 22 flags is on. */
+/** Full-featured default: every one of the 29 flags is on. */
 export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   annotations: true,
   wordTranslation: true,
@@ -57,6 +57,13 @@ export const DEFAULT_FEATURE_FLAGS: FeatureFlags = {
   cloudSync: true,
   vocabularyBook: true,
   autoScroll: true,
+  studyTape: true,
+  pdfMarginExpand: true,
+  noteLayers: true,
+  laserPointer: true,
+  lassoAndShapes: true,
+  audioNotes: true,
+  stickers: true,
 };
 
 /* -------------------------------------------------------------------------- */
@@ -173,6 +180,48 @@ export const FEATURE_CATALOG: readonly FeatureMeta[] = [
     description: '页面归一化坐标手写批注，支持撤销与按页清除。',
   },
   {
+    key: 'noteLayers',
+    category: 'study',
+    label: '笔记图层',
+    description: '主笔记 / 刷题解答 / 背书胶带三层独立显隐与锁定，互相不干扰。',
+  },
+  {
+    key: 'pdfMarginExpand',
+    category: 'study',
+    label: '留白扩页',
+    description: '为 PDF 页边与底部扩出可手写留白，支持康奈尔网格、点阵与横线纸面。',
+  },
+  {
+    key: 'studyTape',
+    category: 'study',
+    label: '背书胶带',
+    description: '用胶带遮住答案区，点按逐条显影，反复自测背诵。',
+  },
+  {
+    key: 'lassoAndShapes',
+    category: 'study',
+    label: '套索与图形',
+    description: '套索整块选中墨迹搬移、笔刷擦除，并支持矩形/椭圆/直线/箭头标注。',
+  },
+  {
+    key: 'laserPointer',
+    category: 'study',
+    label: '激光笔',
+    description: '讲解时以光点指示页面位置，松手自动淡出，不留永久痕迹。',
+  },
+  {
+    key: 'audioNotes',
+    category: 'study',
+    label: '语音笔记',
+    description: '为任意页面录制语音备忘，与手写标注同页归档并按页排序。',
+  },
+  {
+    key: 'stickers',
+    category: 'study',
+    label: '学术贴纸',
+    description: '重点、易错、必考、已掌握等十种学术贴纸随手盖章，复习状态一眼可见。',
+  },
+  {
     key: 'screenshotClip',
     category: 'study',
     label: '截图剪藏',
@@ -218,7 +267,7 @@ export const FEATURE_PRESETS: Record<'minimal' | 'academic' | 'all', FeaturePres
   academic: {
     label: '学术精读',
     description:
-      '学术阅读 + 严谨翻译：标注、单词/段落/全文翻译、质检、术语表、引文、截图剪藏，以及生词本、云同步与自动滚动。',
+      '学术阅读 + 严谨翻译 + StarNote 笔记核心：标注、单词/段落/全文翻译、质检、术语表、引文、截图剪藏，图层、留白扩页、背书胶带与套索图形，以及生词本、云同步与自动滚动。',
     flags: withFlags([
       'annotations',
       'wordTranslation',
@@ -235,11 +284,16 @@ export const FEATURE_PRESETS: Record<'minimal' | 'academic' | 'all', FeaturePres
       'vocabularyBook',
       'cloudSync',
       'autoScroll',
+      'noteLayers',
+      'pdfMarginExpand',
+      'studyTape',
+      'lassoAndShapes',
     ]),
   },
   all: {
     label: '全部功能',
-    description: '22 项功能全部开启，包含 AI 助手、思维导图、双语朗读、标尺、番茄钟与云同步。',
+    description:
+      '29 项功能全部开启，包含 AI 助手、思维导图、双语朗读、标尺、番茄钟、云同步与整套 StarNote 笔记工具。',
     flags: withFlags(Object.keys(DEFAULT_FEATURE_FLAGS) as (keyof FeatureFlags)[]),
   },
 };
